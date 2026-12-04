@@ -1,0 +1,407 @@
+package com.example.ui.screens
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import com.example.domain.AnalyticsEngine
+import com.example.domain.TrendPoint
+import com.example.ui.GymAppUiState
+import com.example.ui.GymViewModel
+import com.example.ui.components.EvidencePill
+import com.example.ui.components.MetricStatCard
+import com.example.ui.components.SectionHeader
+import com.example.ui.components.SegmentedPillTabs
+import com.example.ui.components.SimpleTrendChart
+import com.example.ui.theme.MonoFontFamily
+import java.time.LocalDate
+import java.time.format.DateTimeFormatter
+
+@Composable
+fun AnalyticsScreen(
+    state: GymAppUiState,
+    viewModel: GymViewModel
+) {
+    var tabIndex by remember { mutableIntStateOf(0) }
+    val loggedExercises = remember(state.sessionsWithDetails, state.exercises) {
+        val loggedIds = state.completedSessions
+            .flatMap { it.exercises }
+            .map { it.sessionExercise.exerciseId }
+            .distinct()
+        val matching = state.exercises.filter { it.id in loggedIds }
+        if (matching.isNotEmpty()) matching else state.exercises
+    }
+    var selectedExerciseId by remember(loggedExercises) {
+        mutableStateOf(loggedExercises.firstOrNull()?.id ?: "leg_press")
+    }
+
+    Column(modifier = Modifier.fillMaxSize()) {
+        SegmentedPillTabs(
+            tabs = listOf("Exercises", "Volume", "Fitness"),
+            selectedIndex = tabIndex,
+            onSelect = { tabIndex = it }
+        )
+
+        when (tabIndex) {
+            0 -> ExerciseAnalyticsTab(state, viewModel, loggedExercises, selectedExerciseId) { selectedExerciseId = it }
+            1 -> VolumeAnalyticsTab(state)
+            2 -> FitnessAnalyticsTab(state)
+        }
+    }
+}
+
+@Composable
+private fun ExerciseAnalyticsTab(
+    state: GymAppUiState,
+    viewModel: GymViewModel,
+    exercises: List<com.example.data.local.ExerciseEntity>,
+    selectedId: String,
+    onSelect: (String) -> Unit
+) {
+    val currentEx = exercises.find { it.id == selectedId } ?: exercises.firstOrNull()
+    val analytics = remember(selectedId, state.sessionsWithDetails) {
+        if (currentEx != null) viewModel.getExerciseAnalytics(currentEx.id, currentEx.name) else null
+    }
+    val primaryEq = analytics?.equipmentGroups?.firstOrNull()
+        ?: currentEx?.equipmentCategory.orEmpty()
+    val progression = remember(selectedId, primaryEq, state.sessionsWithDetails, state.readinessCheckIns) {
+        viewModel.getProgressionRecommendation(selectedId, primaryEq)
+    }
+    val dateFmt = DateTimeFormatter.ofPattern("dd MMM yyyy")
+
+    LazyColumn(
+        modifier = Modifier.fillMaxSize().padding(horizontal = 16.dp),
+        contentPadding = PaddingValues(top = 14.dp, bottom = 28.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp)
+    ) {
+        item {
+            SectionHeader("Exercise Performance", "Real logged sets only — missing weights are never fabricated")
+            Spacer(Modifier.height(8.dp))
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                items(exercises, key = { it.id }) { ex ->
+                    FilterChip(
+                        selected = ex.id == selectedId,
+                        onClick = { onSelect(ex.id) },
+                        label = { Text(ex.name) }
+                    )
+                }
+            }
+        }
+
+        if (analytics != null) {
+            item {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+                        MetricStatCard(
+                            label = "Total Sets / Reps",
+                            value = "${analytics.totalSets} / ${analytics.totalReps}",
+                            detail = "${analytics.totalSessionsCompleted} completed session(s)",
+                            modifier = Modifier.weight(1f)
+                        )
+                        MetricStatCard(
+                            label = "Recorded Volume",
+                            value = analytics.totalVolumeKg?.let { "${AnalyticsEngine.formatKg(it)} kg" } ?: "Not recorded",
+                            detail = "${analytics.setsWithRecordedWeight} weighted • ${analytics.setsWithoutRecordedWeight} unrecorded",
+                            accentColor = MaterialTheme.colorScheme.secondary,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+                        MetricStatCard(
+                            label = "Best Set",
+                            value = analytics.bestSetSummary,
+                            detail = "Consistency: ${analytics.consistencyPercent.toInt()}%",
+                            accentColor = MaterialTheme.colorScheme.tertiary,
+                            modifier = Modifier.weight(1f)
+                        )
+                        MetricStatCard(
+                            label = "Est. 1RM (Epley)",
+                            value = analytics.bestEstimated1RmKg?.let { "${AnalyticsEngine.formatKg(it)} kg" } ?: "N/A",
+                            detail = "Estimate only (1–12 reps)",
+                            accentColor = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+            }
+
+            // Formula & Equipment-Comparability Transparency Box
+            item {
+                Surface(
+                    shape = MaterialTheme.shapes.small,
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text("Load Trend: ${analytics.loadTrendSummary}", style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Medium)
+                        Text("Rep Trend: ${analytics.repTrendSummary}", style = MaterialTheme.typography.bodySmall)
+                        Text(analytics.estimated1RmFormulaNote, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
+            }
+
+            // Historical Performance Charts (Top Weight or Total Reps)
+            item {
+                val weightPoints = analytics.historyPoints.mapNotNull { pt ->
+                    pt.topWeightKg?.let { TrendPoint(pt.epochDay, it) }
+                }
+                if (weightPoints.isNotEmpty()) {
+                    SimpleTrendChart(
+                        title = "${analytics.exerciseName} — Top Weight Trend",
+                        unit = "kg",
+                        points = weightPoints
+                    )
+                } else {
+                    SimpleTrendChart(
+                        title = "${analytics.exerciseName} — Total Reps Trend",
+                        unit = "reps",
+                        points = analytics.historyPoints.map { TrendPoint(it.epochDay, it.totalReps.toDouble()) },
+                        lineColor = MaterialTheme.colorScheme.secondary
+                    )
+                }
+            }
+
+            // Deterministic Double-Progression Evaluation
+            item {
+                Surface(
+                    shape = MaterialTheme.shapes.medium,
+                    color = MaterialTheme.colorScheme.surface,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .border(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.45f), MaterialTheme.shapes.medium)
+                            .padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                            Text("Double-Progression Engine", style = MaterialTheme.typography.titleMedium)
+                            EvidencePill(progression.evidenceBasis)
+                        }
+                        Text(progression.signal.displayName, style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+                        Text("Observed: ${progression.observed}", style = MaterialTheme.typography.bodySmall)
+                        Text("Data: ${progression.supportingData}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text("Next Step: ${progression.recommendation}", style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Medium)
+                        Text("Why: ${progression.reasoning}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text("Source: ${progression.citation}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.secondary)
+                    }
+                }
+            }
+
+            // Session-by-Session Comparison Table
+            if (analytics.historyPoints.isNotEmpty()) {
+                item {
+                    SectionHeader("Session Comparison", "Same exercise across logged sessions")
+                }
+                items(analytics.historyPoints.reversed()) { pt ->
+                    Surface(
+                        shape = MaterialTheme.shapes.small,
+                        color = MaterialTheme.colorScheme.surface,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .border(1.dp, MaterialTheme.colorScheme.outlineVariant, MaterialTheme.shapes.small)
+                                .padding(12.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("${LocalDate.ofEpochDay(pt.epochDay).format(dateFmt)} • ${pt.sessionTitle}", style = MaterialTheme.typography.titleSmall)
+                                Text(pt.equipmentUsed, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                            Column(horizontalAlignment = Alignment.End) {
+                                Text(
+                                    text = "${pt.topWeightKg?.let { "${AnalyticsEngine.formatKg(it)} kg" } ?: "Not recorded"} • ${pt.totalReps} reps",
+                                    style = MaterialTheme.typography.labelMedium.copy(fontFamily = MonoFontFamily)
+                                )
+                                pt.avgRir?.let {
+                                    Text("Avg RIR ${String.format("%.1f", it)}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.secondary)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun VolumeAnalyticsTab(state: GymAppUiState) {
+    val vol = state.weeklyVolume
+    val maxSets = (vol.muscleMetrics.maxOfOrNull { it.fractionalSets } ?: 1.0).coerceAtLeast(1.0)
+
+    LazyColumn(
+        modifier = Modifier.fillMaxSize().padding(horizontal = 16.dp),
+        contentPadding = PaddingValues(top = 14.dp, bottom = 28.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp)
+    ) {
+        item {
+            SectionHeader("Weekly Volume & Balance", vol.weekLabel)
+        }
+
+        // Push vs Pull & Lower-Body Pattern Distribution
+        item {
+            Surface(
+                shape = MaterialTheme.shapes.medium,
+                color = MaterialTheme.colorScheme.surface,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier
+                        .border(1.dp, MaterialTheme.colorScheme.outlineVariant, MaterialTheme.shapes.medium)
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text("Push vs. Pull Balance", style = MaterialTheme.typography.titleMedium)
+                    Text(vol.pushPullRatioText, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.primary)
+
+                    val totalPP = (vol.pushSets + vol.pullSets).coerceAtLeast(1)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(14.dp)
+                            .clip(RoundedCornerShape(50))
+                            .background(MaterialTheme.colorScheme.surfaceVariant)
+                    ) {
+                        if (vol.pushSets > 0) {
+                            Box(
+                                modifier = Modifier
+                                    .weight(vol.pushSets.toFloat() / totalPP)
+                                    .fillMaxHeight()
+                                    .background(MaterialTheme.colorScheme.tertiary)
+                            )
+                        }
+                        if (vol.pullSets > 0) {
+                            Box(
+                                modifier = Modifier
+                                    .weight(vol.pullSets.toFloat() / totalPP)
+                                    .fillMaxHeight()
+                                    .background(MaterialTheme.colorScheme.primary)
+                            )
+                        }
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+                        Text("Push: ${vol.pushSets} sets", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.tertiary)
+                        Text("Pull: ${vol.pullSets} sets", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+                    }
+
+                    HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
+                    Text("Lower-Body Pattern Distribution", style = MaterialTheme.typography.titleSmall)
+                    if (vol.lowerPatternSets.isEmpty()) {
+                        Text("No lower-body resistance sets logged in this window.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    } else {
+                        vol.lowerPatternSets.forEach { (pattern, sets) ->
+                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                Text(pattern.displayName, style = MaterialTheme.typography.bodySmall)
+                                Text("$sets sets", style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFontFamily))
+                            }
+                        }
+                    }
+
+                    HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
+                    Text("Program Balance Notes", style = MaterialTheme.typography.titleSmall)
+                    vol.balanceObservations.forEach { obs ->
+                        Text("• $obs", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
+            }
+        }
+
+        // All 17 Muscle Groups Breakdown
+        item {
+            SectionHeader("Muscle-Group Map", "Direct sets + fractional synergist credit (0.5× secondary)")
+        }
+
+        items(vol.muscleMetrics, key = { it.muscle.name }) { m ->
+            val fillFraction = (m.fractionalSets / maxSets).toFloat().coerceIn(0f, 1f)
+            Surface(
+                shape = MaterialTheme.shapes.small,
+                color = MaterialTheme.colorScheme.surface,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier
+                        .border(1.dp, MaterialTheme.colorScheme.outlineVariant, MaterialTheme.shapes.small)
+                        .padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Text(m.muscle.displayName, style = MaterialTheme.typography.titleSmall)
+                        Text(
+                            text = "${m.directSets} direct (${String.format("%.1f", m.fractionalSets)} eq) • ${m.weeklyFrequency}×/wk",
+                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFontFamily),
+                            color = if (m.fractionalSets > 0) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(8.dp)
+                            .clip(RoundedCornerShape(50))
+                            .background(MaterialTheme.colorScheme.surfaceVariant)
+                    ) {
+                        if (fillFraction > 0f) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth(fillFraction)
+                                    .fillMaxHeight()
+                                    .background(MaterialTheme.colorScheme.primary)
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun FitnessAnalyticsTab(state: GymAppUiState) {
+    val f = state.fitnessAnalytics
+
+    LazyColumn(
+        modifier = Modifier.fillMaxSize().padding(horizontal = 16.dp),
+        contentPadding = PaddingValues(top = 14.dp, bottom = 28.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp)
+    ) {
+        item {
+            SectionHeader("Body & Endurance Trends", "Built strictly from logged measurements & cardio sessions")
+        }
+
+        item {
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+                MetricStatCard(
+                    label = "Cardio Total",
+                    value = "${f.totalCardioMinutes.toInt()} min",
+                    detail = "${AnalyticsEngine.formatKg(f.totalCardioDistanceKm)} km logged",
+                    modifier = Modifier.weight(1f)
+                )
+                MetricStatCard(
+                    label = "Avg Run Pace",
+                    value = f.averageRunPaceMinPerKm?.let { String.format("%.2f /km", it) } ?: "N/A",
+                    detail = if (f.averageRunPaceMinPerKm == null) "Log distance & time" else "Logged pace",
+                    accentColor = MaterialTheme.colorScheme.secondary,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+        }
+
+        item { SimpleTrendChart("Body Weight Trend", "kg", f.weightPoints, MaterialTheme.colorScheme.primary) }
+        item { SimpleTrendChart("Waist Circumference Trend", "cm", f.waistPoints, MaterialTheme.colorScheme.secondary) }
+        item { SimpleTrendChart("Push-Up Progression (Goal: 25+)", "reps", f.pushUpPoints, MaterialTheme.colorScheme.tertiary) }
+        item { SimpleTrendChart("Pull-Up Progression (Goal: 6+)", "reps", f.pullUpPoints, MaterialTheme.colorScheme.primary) }
+        item { SimpleTrendChart("Plank Hold Progression (Goal: 60s)", "sec", f.plankPoints, MaterialTheme.colorScheme.secondary) }
+    }
+}

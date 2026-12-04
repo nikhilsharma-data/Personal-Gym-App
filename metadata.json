@@ -1,0 +1,6 @@
+{
+  "name": "Gym Companion",
+  "description": "Personal single-user gym companion for structured training, workout logging, evidence-based progression analytics, and AI coaching.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

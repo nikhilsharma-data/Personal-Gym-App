@@ -33,7 +33,11 @@ enum class MovementPattern(val displayName: String, val balanceCategory: String)
     CORE_ANTI_EXTENSION("Core Anti-Extension", "CORE"),
     CORE_ANTI_ROTATION("Core Anti-Rotation", "CORE"),
     LOADED_CARRY("Loaded Carry", "CORE"),
-    CARDIOVASCULAR("Cardiovascular Conditioning", "CARDIO")
+    CARDIOVASCULAR("Cardiovascular Conditioning", "CARDIO"),
+    ELBOW_FLEXION("Elbow Flexion (Biceps)", "ISOLATION"),
+    ELBOW_EXTENSION("Elbow Extension (Triceps)", "ISOLATION"),
+    SHOULDER_ABDUCTION("Shoulder Abduction (Side Delts)", "ISOLATION"),
+    ANKLE_PLANTARFLEXION("Ankle Plantarflexion (Calves)", "ISOLATION")
 }
 
 enum class EquipmentCategory(val displayName: String) {

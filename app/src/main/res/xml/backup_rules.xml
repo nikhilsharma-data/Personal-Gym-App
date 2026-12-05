@@ -1,13 +1,13 @@
-<?xml version="1.0" encoding="utf-8"?><!--
-   Sample backup rules file; uncomment and customize as necessary.
-   See https://developer.android.com/guide/topics/data/autobackup
-   for details.
-   Note: This file is ignored for devices older than API 31
-   See https://developer.android.com/about/versions/12/backup-restore
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+   Android Auto Backup rules (API 24-30).
+   Excludes private local fitness/health database and Firebase App Check debug secrets
+   from automatic third-party cloud backup. Users retain explicit control over exports
+   via the in-app Storage Access Framework JSON/CSV backup tools.
 -->
 <full-backup-content>
-    <!--
-   <include domain="sharedpref" path="."/>
-   <exclude domain="sharedpref" path="device.xml"/>
--->
+    <exclude domain="database" path="gym_companion_private.db" />
+    <exclude domain="database" path="gym_companion_private.db-wal" />
+    <exclude domain="database" path="gym_companion_private.db-shm" />
+    <exclude domain="sharedpref" path="." />
 </full-backup-content>

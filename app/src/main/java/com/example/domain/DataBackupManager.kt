@@ -5,9 +5,24 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.time.LocalDate
 
+data class ParsedBackupPayload(
+    val backupVersion: Int,
+    val profile: UserProfileEntity?,
+    val equipment: List<EquipmentItemEntity>,
+    val trainingBlocks: List<TrainingBlockEntity>,
+    val sessions: List<WorkoutSessionEntity>,
+    val sessionExercises: List<SessionExerciseEntity>,
+    val sets: List<WorkoutSetEntity>,
+    val readiness: List<ReadinessCheckInEntity>,
+    val measurements: List<BodyMeasurementEntity>,
+    val evidenceSources: List<EvidenceSourceEntity>,
+    val recommendations: List<AiRecommendationEntity>
+)
+
 object DataBackupManager {
 
-    private const val BACKUP_VERSION = 1
+    private const val BACKUP_VERSION = 2
+    private val SUPPORTED_BACKUP_VERSIONS = 1..2
 
     suspend fun exportFullJson(dao: GymDao): String {
         val root = JSONObject()
@@ -85,6 +100,7 @@ object DataBackupManager {
                     put("status", s.status)
                     put("notes", s.notes)
                     put("reducedVolumeApplied", s.reducedVolumeApplied)
+                    put("updatedAtMillis", s.updatedAtMillis)
                 })
             }
         })
@@ -214,258 +230,278 @@ object DataBackupManager {
         return root.toString(2)
     }
 
-    suspend fun importFullJson(dao: GymDao, jsonText: String): Result<String> {
-        return runCatching {
-            val root = JSONObject(jsonText)
-            if (!root.has("backupVersion") || !root.has("sessions")) {
-                throw IllegalArgumentException("Invalid Gym Companion backup file.")
-            }
+    /**
+     * Parses and validates the entire JSON backup in memory BEFORE modifying the database.
+     * Prevents partial/corrupted files from wiping existing workout history.
+     */
+    fun parseAndValidateBackup(jsonText: String): ParsedBackupPayload {
+        if (jsonText.isBlank()) {
+            throw IllegalArgumentException("Backup file is empty.")
+        }
+        val root = JSONObject(jsonText)
+        if (!root.has("backupVersion") || !root.has("sessions")) {
+            throw IllegalArgumentException("Invalid Gym Companion backup file: missing required header fields.")
+        }
+        val version = root.getInt("backupVersion")
+        if (version !in SUPPORTED_BACKUP_VERSIONS) {
+            throw IllegalArgumentException("Unsupported backup version $version (supported: ${SUPPORTED_BACKUP_VERSIONS.first}..${SUPPORTED_BACKUP_VERSIONS.last}).")
+        }
 
-            // Clear current data before restore
-            dao.clearSets()
-            dao.clearSessionExercises()
-            dao.clearSessions()
-            dao.clearTrainingBlocks()
-            dao.clearReadiness()
-            dao.clearMeasurements()
-            dao.clearRecommendations()
-            dao.clearEvidenceSources()
-            dao.clearEquipment()
-            dao.clearProfile()
+        val profile = root.optJSONObject("profile")?.let { p ->
+            UserProfileEntity(
+                id = 1,
+                age = p.optInt("age", 25).coerceIn(13, 120),
+                heightCm = p.optDouble("heightCm", 160.0).coerceIn(80.0, 260.0),
+                currentWeightKg = p.optDouble("currentWeightKg", 60.0).coerceIn(25.0, 350.0),
+                trainingDaysPerWeek = p.optInt("trainingDaysPerWeek", 3).coerceIn(1, 7),
+                sessionDurationMin = p.optInt("sessionDurationMin", 45).coerceIn(10, 240),
+                sessionDurationMax = p.optInt("sessionDurationMax", 70).coerceIn(15, 300),
+                primaryGoal = p.optString("primaryGoal"),
+                secondaryGoals = p.optString("secondaryGoals"),
+                benchmarkRun1600mSec = p.optInt("benchmarkRun1600mSec", 420).coerceAtLeast(180),
+                benchmarkRun5kSec = p.optInt("benchmarkRun5kSec", 1620).coerceAtLeast(600),
+                benchmarkPushUps = p.optInt("benchmarkPushUps", 25).coerceAtLeast(1),
+                benchmarkPullUps = p.optInt("benchmarkPullUps", 6).coerceAtLeast(1),
+                benchmarkBodyweightSquats = p.optInt("benchmarkBodyweightSquats", 40).coerceAtLeast(1),
+                benchmarkPlankSec = p.optInt("benchmarkPlankSec", 60).coerceAtLeast(10),
+                trainingBackground = p.optString("trainingBackground"),
+                currentInjuries = p.optString("currentInjuries"),
+                painTriggers = p.optString("painTriggers"),
+                exercisesToAvoid = p.optString("exercisesToAvoid"),
+                medicalRestrictions = p.optString("medicalRestrictions"),
+                professionalAdvice = p.optString("professionalAdvice")
+            )
+        }
 
-            // Ensure exercise library is populated
-            if (dao.getExercisesOnce().isEmpty()) {
-                dao.upsertAllExercises(SeedExercises.all)
-            }
-
-            root.optJSONObject("profile")?.let { p ->
-                dao.upsertProfile(
-                    UserProfileEntity(
-                        id = 1,
-                        age = p.optInt("age", 25),
-                        heightCm = p.optDouble("heightCm", 160.0),
-                        currentWeightKg = p.optDouble("currentWeightKg", 60.0),
-                        trainingDaysPerWeek = p.optInt("trainingDaysPerWeek", 3),
-                        sessionDurationMin = p.optInt("sessionDurationMin", 45),
-                        sessionDurationMax = p.optInt("sessionDurationMax", 70),
-                        primaryGoal = p.optString("primaryGoal"),
-                        secondaryGoals = p.optString("secondaryGoals"),
-                        benchmarkRun1600mSec = p.optInt("benchmarkRun1600mSec", 420),
-                        benchmarkRun5kSec = p.optInt("benchmarkRun5kSec", 1620),
-                        benchmarkPushUps = p.optInt("benchmarkPushUps", 25),
-                        benchmarkPullUps = p.optInt("benchmarkPullUps", 6),
-                        benchmarkBodyweightSquats = p.optInt("benchmarkBodyweightSquats", 40),
-                        benchmarkPlankSec = p.optInt("benchmarkPlankSec", 60),
-                        trainingBackground = p.optString("trainingBackground"),
-                        currentInjuries = p.optString("currentInjuries"),
-                        painTriggers = p.optString("painTriggers"),
-                        exercisesToAvoid = p.optString("exercisesToAvoid"),
-                        medicalRestrictions = p.optString("medicalRestrictions"),
-                        professionalAdvice = p.optString("professionalAdvice")
-                    )
+        val equipment = root.optJSONArray("equipment")?.let { arr ->
+            (0 until arr.length()).map { i ->
+                val o = arr.getJSONObject(i)
+                EquipmentItemEntity(
+                    id = o.getString("id"),
+                    name = o.getString("name"),
+                    category = o.getString("category"),
+                    isAvailable = o.optBoolean("isAvailable", true),
+                    notes = o.optString("notes")
                 )
             }
+        }.orEmpty()
 
-            root.optJSONArray("equipment")?.let { arr ->
-                val list = (0 until arr.length()).map { i ->
-                    val o = arr.getJSONObject(i)
-                    EquipmentItemEntity(
-                        id = o.getString("id"),
-                        name = o.getString("name"),
-                        category = o.getString("category"),
-                        isAvailable = o.optBoolean("isAvailable", true),
-                        notes = o.optString("notes")
-                    )
-                }
-                dao.upsertAllEquipment(list)
+        val trainingBlocks = root.optJSONArray("trainingBlocks")?.let { arr ->
+            (0 until arr.length()).map { i ->
+                val o = arr.getJSONObject(i)
+                TrainingBlockEntity(
+                    id = o.getLong("id"),
+                    name = o.getString("name"),
+                    description = o.optString("description"),
+                    startDateEpochDay = o.getLong("startDateEpochDay"),
+                    durationWeeks = o.optInt("durationWeeks", 4).coerceIn(1, 52),
+                    sessionsPerWeek = o.optInt("sessionsPerWeek", 3).coerceIn(1, 7),
+                    isActive = o.optBoolean("isActive", true),
+                    status = o.optString("status", "ACTIVE"),
+                    rationale = o.optString("rationale"),
+                    evidenceCitation = o.optString("evidenceCitation")
+                )
             }
+        }.orEmpty()
 
-            root.optJSONArray("trainingBlocks")?.let { arr ->
-                for (i in 0 until arr.length()) {
-                    val o = arr.getJSONObject(i)
-                    dao.insertTrainingBlock(
-                        TrainingBlockEntity(
-                            id = o.getLong("id"),
-                            name = o.getString("name"),
-                            description = o.optString("description"),
-                            startDateEpochDay = o.getLong("startDateEpochDay"),
-                            durationWeeks = o.optInt("durationWeeks", 4),
-                            sessionsPerWeek = o.optInt("sessionsPerWeek", 3),
-                            isActive = o.optBoolean("isActive", true),
-                            status = o.optString("status", "ACTIVE"),
-                            rationale = o.optString("rationale"),
-                            evidenceCitation = o.optString("evidenceCitation")
-                        )
-                    )
+        val sessionsArr = root.getJSONArray("sessions")
+        val sessions = (0 until sessionsArr.length()).map { i ->
+            val o = sessionsArr.getJSONObject(i)
+            val started = o.optNullableLong("startedAtMillis")
+            val completed = o.optNullableLong("completedAtMillis")
+            WorkoutSessionEntity(
+                id = o.getLong("id"),
+                blockId = o.getLong("blockId"),
+                sessionNumber = o.optInt("sessionNumber", i + 1),
+                weekNumber = o.optInt("weekNumber", 1),
+                templateCode = o.optString("templateCode", "A"),
+                title = o.getString("title"),
+                scheduledDateEpochDay = o.getLong("scheduledDateEpochDay"),
+                startedAtMillis = started,
+                completedAtMillis = completed,
+                durationMinutes = o.optNullableInt("durationMinutes"),
+                status = o.optString("status", "PLANNED"),
+                notes = o.optString("notes"),
+                reducedVolumeApplied = o.optBoolean("reducedVolumeApplied", false),
+                updatedAtMillis = o.optLong("updatedAtMillis", completed ?: started ?: 0L)
+            )
+        }
+        val validSessionIds = sessions.map { it.id }.toSet()
+
+        val sessionExercises = root.optJSONArray("sessionExercises")?.let { arr ->
+            (0 until arr.length()).map { i ->
+                val o = arr.getJSONObject(i)
+                val sessionId = o.getLong("sessionId")
+                if (validSessionIds.isNotEmpty() && sessionId !in validSessionIds) {
+                    throw IllegalArgumentException("Backup integrity error: session exercise references missing sessionId=$sessionId.")
                 }
+                SessionExerciseEntity(
+                    id = o.getLong("id"),
+                    sessionId = sessionId,
+                    exerciseId = o.getString("exerciseId"),
+                    exerciseNameSnapshot = o.getString("exerciseNameSnapshot"),
+                    equipmentUsed = o.optString("equipmentUsed"),
+                    orderIndex = o.optInt("orderIndex", i),
+                    targetSets = o.optInt("targetSets", 2),
+                    targetRepMin = o.optInt("targetRepMin", 8),
+                    targetRepMax = o.optInt("targetRepMax", 12),
+                    targetRirMin = o.optInt("targetRirMin", 1),
+                    targetRirMax = o.optInt("targetRirMax", 3),
+                    defaultRestSeconds = o.optInt("defaultRestSeconds", 90),
+                    isCompleted = o.optBoolean("isCompleted", false),
+                    isSkipped = o.optBoolean("isSkipped", false),
+                    skipReason = o.optString("skipReason"),
+                    replacedFromExerciseName = o.optNullableString("replacedFromExerciseName"),
+                    difficultyRating = o.optNullableInt("difficultyRating"),
+                    painOrDiscomfort = o.optString("painOrDiscomfort"),
+                    painSeverity = o.optInt("painSeverity", 0).coerceIn(0, 3),
+                    notes = o.optString("notes")
+                )
             }
+        }.orEmpty()
+        val validSeIds = sessionExercises.map { it.id }.toSet()
 
-            var sessionCount = 0
-            root.optJSONArray("sessions")?.let { arr ->
-                for (i in 0 until arr.length()) {
-                    val o = arr.getJSONObject(i)
-                    dao.insertSession(
-                        WorkoutSessionEntity(
-                            id = o.getLong("id"),
-                            blockId = o.getLong("blockId"),
-                            sessionNumber = o.optInt("sessionNumber", i + 1),
-                            weekNumber = o.optInt("weekNumber", 1),
-                            templateCode = o.optString("templateCode", "A"),
-                            title = o.getString("title"),
-                            scheduledDateEpochDay = o.getLong("scheduledDateEpochDay"),
-                            startedAtMillis = o.optNullableLong("startedAtMillis"),
-                            completedAtMillis = o.optNullableLong("completedAtMillis"),
-                            durationMinutes = o.optNullableInt("durationMinutes"),
-                            status = o.optString("status", "PLANNED"),
-                            notes = o.optString("notes"),
-                            reducedVolumeApplied = o.optBoolean("reducedVolumeApplied", false)
-                        )
-                    )
-                    sessionCount++
+        val sets = root.optJSONArray("sets")?.let { arr ->
+            (0 until arr.length()).map { i ->
+                val o = arr.getJSONObject(i)
+                val seId = o.getLong("sessionExerciseId")
+                if (validSeIds.isNotEmpty() && seId !in validSeIds) {
+                    throw IllegalArgumentException("Backup integrity error: set references missing sessionExerciseId=$seId.")
                 }
+                val parsedWeight = o.optNullableDouble("weightKg")?.takeIf { it.isFinite() && it >= 0.0 }
+                WorkoutSetEntity(
+                    id = o.getLong("id"),
+                    sessionExerciseId = seId,
+                    setNumber = o.optInt("setNumber", 1).coerceAtLeast(1),
+                    weightKg = parsedWeight,
+                    reps = o.optNullableInt("reps")?.takeIf { it >= 0 },
+                    durationSeconds = o.optNullableInt("durationSeconds")?.takeIf { it >= 0 },
+                    distanceKm = o.optNullableDouble("distanceKm")?.takeIf { it.isFinite() && it >= 0.0 },
+                    rir = o.optNullableInt("rir")?.coerceIn(0, 10),
+                    restSeconds = o.optNullableInt("restSeconds")?.takeIf { it >= 0 },
+                    isCompleted = o.optBoolean("isCompleted", false),
+                    isWarmup = o.optBoolean("isWarmup", false),
+                    notes = o.optString("notes")
+                )
             }
+        }.orEmpty()
 
-            root.optJSONArray("sessionExercises")?.let { arr ->
-                for (i in 0 until arr.length()) {
-                    val o = arr.getJSONObject(i)
-                    dao.insertSessionExercise(
-                        SessionExerciseEntity(
-                            id = o.getLong("id"),
-                            sessionId = o.getLong("sessionId"),
-                            exerciseId = o.getString("exerciseId"),
-                            exerciseNameSnapshot = o.getString("exerciseNameSnapshot"),
-                            equipmentUsed = o.optString("equipmentUsed"),
-                            orderIndex = o.optInt("orderIndex", i),
-                            targetSets = o.optInt("targetSets", 2),
-                            targetRepMin = o.optInt("targetRepMin", 8),
-                            targetRepMax = o.optInt("targetRepMax", 12),
-                            targetRirMin = o.optInt("targetRirMin", 1),
-                            targetRirMax = o.optInt("targetRirMax", 3),
-                            defaultRestSeconds = o.optInt("defaultRestSeconds", 90),
-                            isCompleted = o.optBoolean("isCompleted", false),
-                            isSkipped = o.optBoolean("isSkipped", false),
-                            skipReason = o.optString("skipReason"),
-                            replacedFromExerciseName = o.optNullableString("replacedFromExerciseName"),
-                            difficultyRating = o.optNullableInt("difficultyRating"),
-                            painOrDiscomfort = o.optString("painOrDiscomfort"),
-                            painSeverity = o.optInt("painSeverity", 0),
-                            notes = o.optString("notes")
-                        )
-                    )
-                }
+        val readiness = root.optJSONArray("readiness")?.let { arr ->
+            (0 until arr.length()).map { i ->
+                val o = arr.getJSONObject(i)
+                ReadinessCheckInEntity(
+                    id = o.getLong("id"),
+                    sessionId = o.optNullableLong("sessionId"),
+                    dateEpochDay = o.getLong("dateEpochDay"),
+                    energyLevel = o.optInt("energyLevel", 7).coerceIn(1, 10),
+                    sleepHours = o.optDouble("sleepHours", 7.5).coerceIn(0.0, 24.0),
+                    sleepQuality = o.optInt("sleepQuality", 7).coerceIn(1, 10),
+                    muscleSoreness = o.optInt("muscleSoreness", 3).coerceIn(1, 10),
+                    stressLevel = o.optInt("stressLevel", 4).coerceIn(1, 10),
+                    painOrDiscomfort = o.optString("painOrDiscomfort"),
+                    hasRedFlagSymptoms = o.optBoolean("hasRedFlagSymptoms", false),
+                    motivationLevel = o.optInt("motivationLevel", 7).coerceIn(1, 10),
+                    notes = o.optString("notes")
+                )
             }
+        }.orEmpty()
 
-            root.optJSONArray("sets")?.let { arr ->
-                for (i in 0 until arr.length()) {
-                    val o = arr.getJSONObject(i)
-                    dao.insertSet(
-                        WorkoutSetEntity(
-                            id = o.getLong("id"),
-                            sessionExerciseId = o.getLong("sessionExerciseId"),
-                            setNumber = o.optInt("setNumber", 1),
-                            weightKg = o.optNullableDouble("weightKg"),
-                            reps = o.optNullableInt("reps"),
-                            durationSeconds = o.optNullableInt("durationSeconds"),
-                            distanceKm = o.optNullableDouble("distanceKm"),
-                            rir = o.optNullableInt("rir"),
-                            restSeconds = o.optNullableInt("restSeconds"),
-                            isCompleted = o.optBoolean("isCompleted", false),
-                            isWarmup = o.optBoolean("isWarmup", false),
-                            notes = o.optString("notes")
-                        )
-                    )
-                }
+        val measurements = root.optJSONArray("measurements")?.let { arr ->
+            (0 until arr.length()).map { i ->
+                val o = arr.getJSONObject(i)
+                BodyMeasurementEntity(
+                    id = o.getLong("id"),
+                    dateEpochDay = o.getLong("dateEpochDay"),
+                    weightKg = o.optNullableDouble("weightKg")?.takeIf { it.isFinite() && it > 0.0 },
+                    waistCm = o.optNullableDouble("waistCm")?.takeIf { it.isFinite() && it > 0.0 },
+                    run1600mSeconds = o.optNullableInt("run1600mSeconds")?.takeIf { it > 0 },
+                    run5kSeconds = o.optNullableInt("run5kSeconds")?.takeIf { it > 0 },
+                    maxPushUps = o.optNullableInt("maxPushUps")?.takeIf { it >= 0 },
+                    maxPullUps = o.optNullableInt("maxPullUps")?.takeIf { it >= 0 },
+                    maxSquats = o.optNullableInt("maxSquats")?.takeIf { it >= 0 },
+                    plankSeconds = o.optNullableInt("plankSeconds")?.takeIf { it >= 0 },
+                    cardioDistanceKm = o.optNullableDouble("cardioDistanceKm")?.takeIf { it.isFinite() && it >= 0.0 },
+                    cardioDurationMin = o.optNullableDouble("cardioDurationMin")?.takeIf { it.isFinite() && it >= 0.0 },
+                    notes = o.optString("notes")
+                )
             }
+        }.orEmpty()
 
-            root.optJSONArray("readiness")?.let { arr ->
-                for (i in 0 until arr.length()) {
-                    val o = arr.getJSONObject(i)
-                    dao.insertReadiness(
-                        ReadinessCheckInEntity(
-                            id = o.getLong("id"),
-                            sessionId = o.optNullableLong("sessionId"),
-                            dateEpochDay = o.getLong("dateEpochDay"),
-                            energyLevel = o.optInt("energyLevel", 7),
-                            sleepHours = o.optDouble("sleepHours", 7.5),
-                            sleepQuality = o.optInt("sleepQuality", 7),
-                            muscleSoreness = o.optInt("muscleSoreness", 3),
-                            stressLevel = o.optInt("stressLevel", 4),
-                            painOrDiscomfort = o.optString("painOrDiscomfort"),
-                            hasRedFlagSymptoms = o.optBoolean("hasRedFlagSymptoms", false),
-                            motivationLevel = o.optInt("motivationLevel", 7),
-                            notes = o.optString("notes")
-                        )
-                    )
-                }
+        val evidenceSources = root.optJSONArray("evidenceSources")?.let { arr ->
+            (0 until arr.length()).map { i ->
+                val o = arr.getJSONObject(i)
+                EvidenceSourceEntity(
+                    id = o.getLong("id"),
+                    title = o.getString("title"),
+                    authorsOrOrg = o.optString("authorsOrOrg"),
+                    year = o.optInt("year", 2026),
+                    studyType = o.optString("studyType"),
+                    evidenceLevel = o.optString("evidenceLevel"),
+                    url = o.optString("url"),
+                    keyFindings = o.optString("keyFindings"),
+                    practicalApplication = o.optString("practicalApplication"),
+                    limitations = o.optString("limitations"),
+                    isDefault = o.optBoolean("isDefault", false)
+                )
             }
+        }.orEmpty()
 
-            root.optJSONArray("measurements")?.let { arr ->
-                for (i in 0 until arr.length()) {
-                    val o = arr.getJSONObject(i)
-                    dao.insertMeasurement(
-                        BodyMeasurementEntity(
-                            id = o.getLong("id"),
-                            dateEpochDay = o.getLong("dateEpochDay"),
-                            weightKg = o.optNullableDouble("weightKg"),
-                            waistCm = o.optNullableDouble("waistCm"),
-                            run1600mSeconds = o.optNullableInt("run1600mSeconds"),
-                            run5kSeconds = o.optNullableInt("run5kSeconds"),
-                            maxPushUps = o.optNullableInt("maxPushUps"),
-                            maxPullUps = o.optNullableInt("maxPullUps"),
-                            maxSquats = o.optNullableInt("maxSquats"),
-                            plankSeconds = o.optNullableInt("plankSeconds"),
-                            cardioDistanceKm = o.optNullableDouble("cardioDistanceKm"),
-                            cardioDurationMin = o.optNullableDouble("cardioDurationMin"),
-                            notes = o.optString("notes")
-                        )
-                    )
-                }
+        val recommendations = root.optJSONArray("recommendations")?.let { arr ->
+            (0 until arr.length()).map { i ->
+                val o = arr.getJSONObject(i)
+                AiRecommendationEntity(
+                    id = o.getLong("id"),
+                    createdAtMillis = o.optLong("createdAtMillis", System.currentTimeMillis()),
+                    category = o.optString("category"),
+                    title = o.optString("title"),
+                    observed = o.optString("observed"),
+                    supportingData = o.optString("supportingData"),
+                    recommendation = o.optString("recommendation"),
+                    reasoning = o.optString("reasoning"),
+                    evidenceBasis = o.optString("evidenceBasis"),
+                    citation = o.optString("citation"),
+                    status = o.optString("status", "PENDING"),
+                    proposedNotes = o.optString("proposedNotes")
+                )
             }
+        }.orEmpty()
 
-            root.optJSONArray("evidenceSources")?.let { arr ->
-                for (i in 0 until arr.length()) {
-                    val o = arr.getJSONObject(i)
-                    dao.insertEvidenceSource(
-                        EvidenceSourceEntity(
-                            id = o.getLong("id"),
-                            title = o.getString("title"),
-                            authorsOrOrg = o.optString("authorsOrOrg"),
-                            year = o.optInt("year", 2026),
-                            studyType = o.optString("studyType"),
-                            evidenceLevel = o.optString("evidenceLevel"),
-                            url = o.optString("url"),
-                            keyFindings = o.optString("keyFindings"),
-                            practicalApplication = o.optString("practicalApplication"),
-                            limitations = o.optString("limitations"),
-                            isDefault = o.optBoolean("isDefault", false)
-                        )
-                    )
-                }
-            }
+        return ParsedBackupPayload(
+            backupVersion = version,
+            profile = profile,
+            equipment = equipment,
+            trainingBlocks = trainingBlocks,
+            sessions = sessions,
+            sessionExercises = sessionExercises,
+            sets = sets,
+            readiness = readiness,
+            measurements = measurements,
+            evidenceSources = evidenceSources,
+            recommendations = recommendations
+        )
+    }
 
-            root.optJSONArray("recommendations")?.let { arr ->
-                for (i in 0 until arr.length()) {
-                    val o = arr.getJSONObject(i)
-                    dao.insertRecommendation(
-                        AiRecommendationEntity(
-                            id = o.getLong("id"),
-                            createdAtMillis = o.optLong("createdAtMillis", System.currentTimeMillis()),
-                            category = o.optString("category"),
-                            title = o.optString("title"),
-                            observed = o.optString("observed"),
-                            supportingData = o.optString("supportingData"),
-                            recommendation = o.optString("recommendation"),
-                            reasoning = o.optString("reasoning"),
-                            evidenceBasis = o.optString("evidenceBasis"),
-                            citation = o.optString("citation"),
-                            status = o.optString("status", "PENDING"),
-                            proposedNotes = o.optString("proposedNotes")
-                        )
-                    )
-                }
-            }
+    suspend fun importFullJson(dao: GymDao, jsonText: String): Result<String> {
+        return runCatching {
+            // Phase 1: Fully parse & validate in memory before modifying any database rows
+            val payload = parseAndValidateBackup(jsonText)
 
-            "Restored backup successfully ($sessionCount workout sessions)."
+            // Phase 2: Replace all tables atomically inside a single Room @Transaction
+            dao.replaceAllBackupData(
+                profile = payload.profile,
+                equipment = payload.equipment,
+                exercisesIfEmpty = SeedExercises.all,
+                trainingBlocks = payload.trainingBlocks,
+                sessions = payload.sessions,
+                sessionExercises = payload.sessionExercises,
+                sets = payload.sets,
+                readiness = payload.readiness,
+                measurements = payload.measurements,
+                evidenceSources = payload.evidenceSources,
+                recommendations = payload.recommendations
+            )
+
+            "Restored backup v${payload.backupVersion} atomically (${payload.sessions.size} workout sessions, ${payload.sets.size} sets)."
         }
     }
 

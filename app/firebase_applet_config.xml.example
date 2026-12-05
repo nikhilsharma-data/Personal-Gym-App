@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8" standalone="no"?>
+<!-- Copy to app/src/main/res/values/firebase_applet_config.xml and replace with your own reCAPTCHA site key -->
+<resources>
+    <string name="recaptcha_site_key" translatable="false">YOUR_RECAPTCHA_SITE_KEY</string>
+</resources>

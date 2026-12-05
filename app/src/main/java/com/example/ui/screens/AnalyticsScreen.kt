@@ -69,10 +69,14 @@ private fun ExerciseAnalyticsTab(
     onSelect: (String) -> Unit
 ) {
     val currentEx = exercises.find { it.id == selectedId } ?: exercises.firstOrNull()
-    val analytics = remember(selectedId, state.sessionsWithDetails) {
-        if (currentEx != null) viewModel.getExerciseAnalytics(currentEx.id, currentEx.name) else null
+    var selectedEquipment by remember(selectedId) { mutableStateOf<String?>(null) }
+    val analytics = remember(selectedId, selectedEquipment, state.sessionsWithDetails) {
+        if (currentEx != null) {
+            viewModel.getExerciseAnalytics(currentEx.id, currentEx.name, selectedEquipment)
+        } else null
     }
-    val primaryEq = analytics?.equipmentGroups?.firstOrNull()
+    val primaryEq = selectedEquipment
+        ?: analytics?.equipmentGroups?.firstOrNull()
         ?: currentEx?.equipmentCategory.orEmpty()
     val progression = remember(selectedId, primaryEq, state.sessionsWithDetails, state.readinessCheckIns) {
         viewModel.getProgressionRecommendation(selectedId, primaryEq)
@@ -94,6 +98,31 @@ private fun ExerciseAnalyticsTab(
                         onClick = { onSelect(ex.id) },
                         label = { Text(ex.name) }
                     )
+                }
+            }
+            if (analytics != null && analytics.equipmentGroups.size > 1) {
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    text = "Multiple machines/setups detected — select one machine to compare loads safely:",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.secondary
+                )
+                Spacer(Modifier.height(4.dp))
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    item {
+                        FilterChip(
+                            selected = selectedEquipment == null,
+                            onClick = { selectedEquipment = null },
+                            label = { Text("All (Reps Only)") }
+                        )
+                    }
+                    items(analytics.equipmentGroups, key = { it }) { eq ->
+                        FilterChip(
+                            selected = selectedEquipment == eq,
+                            onClick = { selectedEquipment = eq },
+                            label = { Text(eq) }
+                        )
+                    }
                 }
             }
         }
@@ -150,14 +179,20 @@ private fun ExerciseAnalyticsTab(
                 }
             }
 
-            // Historical Performance Charts (Top Weight or Total Reps)
+            // Historical Performance Charts (Top Weight only when equipment is comparable; otherwise Total Reps)
             item {
-                val weightPoints = analytics.historyPoints.mapNotNull { pt ->
-                    pt.topWeightKg?.let { TrendPoint(pt.epochDay, it) }
+                val hasComparableSingleEquipment = analytics.equipmentGroups.size <= 1 || analytics.selectedEquipment != null
+                val weightPoints = if (hasComparableSingleEquipment) {
+                    analytics.historyPoints.mapNotNull { pt ->
+                        pt.topWeightKg?.let { TrendPoint(pt.epochDay, it) }
+                    }
+                } else {
+                    emptyList()
                 }
                 if (weightPoints.isNotEmpty()) {
+                    val eqLabel = analytics.selectedEquipment ?: analytics.equipmentGroups.firstOrNull().orEmpty()
                     SimpleTrendChart(
-                        title = "${analytics.exerciseName} — Top Weight Trend",
+                        title = "${analytics.exerciseName} — Top Weight ($eqLabel)",
                         unit = "kg",
                         points = weightPoints
                     )
@@ -321,11 +356,12 @@ private fun VolumeAnalyticsTab(state: GymAppUiState) {
 
         // All 17 Muscle Groups Breakdown
         item {
-            SectionHeader("Muscle-Group Map", "Direct sets + fractional synergist credit (0.5× secondary)")
+            SectionHeader("Muscle-Group Map", "Direct primary sets shown separately from 0.5× indirect synergist sets")
         }
 
         items(vol.muscleMetrics, key = { it.muscle.name }) { m ->
-            val fillFraction = (m.fractionalSets / maxSets).toFloat().coerceIn(0f, 1f)
+            val directFraction = (m.directSets.toDouble() / maxSets).toFloat().coerceIn(0f, 1f)
+            val indirectFraction = (m.fractionalIndirectSets / maxSets).toFloat().coerceIn(0f, (1f - directFraction).coerceAtLeast(0f))
             Surface(
                 shape = MaterialTheme.shapes.small,
                 color = MaterialTheme.colorScheme.surface,
@@ -340,25 +376,51 @@ private fun VolumeAnalyticsTab(state: GymAppUiState) {
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                         Text(m.muscle.displayName, style = MaterialTheme.typography.titleSmall)
                         Text(
-                            text = "${m.directSets} direct (${String.format("%.1f", m.fractionalSets)} eq) • ${m.weeklyFrequency}×/wk",
+                            text = "${m.directSets} direct • ${String.format("%.1f", m.fractionalSets)} total eq",
                             style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFontFamily),
                             color = if (m.fractionalSets > 0) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
-                    Box(
+                    Text(
+                        text = if (m.indirectSets > 0) {
+                            "+${m.indirectSets} indirect (${String.format("%.1f", m.fractionalIndirectSets)} eq @ 0.5×) • ${m.directFrequency}× direct / ${m.weeklyFrequency}× total wk"
+                        } else {
+                            "0 indirect • ${m.directFrequency}×/wk"
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Row(
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(8.dp)
                             .clip(RoundedCornerShape(50))
                             .background(MaterialTheme.colorScheme.surfaceVariant)
                     ) {
-                        if (fillFraction > 0f) {
+                        if (directFraction > 0f) {
                             Box(
                                 modifier = Modifier
-                                    .fillMaxWidth(fillFraction)
+                                    .fillMaxWidth(directFraction)
                                     .fillMaxHeight()
                                     .background(MaterialTheme.colorScheme.primary)
                             )
+                        }
+                        if (indirectFraction > 0f) {
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .fillMaxHeight()
+                            ) {
+                                val remainingFrac = if (directFraction < 1f) (indirectFraction / (1f - directFraction)).coerceIn(0f, 1f) else 0f
+                                if (remainingFrac > 0f) {
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth(remainingFrac)
+                                            .fillMaxHeight()
+                                            .background(MaterialTheme.colorScheme.secondary.copy(alpha = 0.7f))
+                                    )
+                                }
+                            }
                         }
                     }
                 }

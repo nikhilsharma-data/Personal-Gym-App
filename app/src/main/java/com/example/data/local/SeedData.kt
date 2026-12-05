@@ -143,6 +143,15 @@ object SeedData {
         )
     }
 
+    /**
+     * Non-destructively refreshes the built-in static exercise reference library on existing
+     * databases (adding newly introduced isolation alternatives and verified URLs/movement patterns)
+     * without touching user workout history, custom equipment, or custom exercises.
+     */
+    suspend fun syncMissingLibraryExercises(dao: GymDao) {
+        dao.upsertAllExercises(SeedExercises.all)
+    }
+
     private suspend fun seedSession1(
         dao: GymDao,
         blockId: Long,

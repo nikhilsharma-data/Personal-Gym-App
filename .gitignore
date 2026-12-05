@@ -14,5 +14,35 @@
 .externalNativeBuild
 .cxx
 local.properties
+
+# Environment & secret configuration files
 .env
+.env.*
+!.env.example
+keystore.properties
+signing.properties
+
+# Keystores, signing certificates & private keys
 debug.keystore
+debug.keystore.base64
+*.jks
+*.keystore
+*.p12
+*.pem
+*.key
+
+# Firebase project configuration (use *.example templates in public repos)
+app/google-services.json
+app/src/main/res/values/firebase_applet_config.xml
+
+# Built APKs/AABs, internal workspace artifacts & exported user data
+.build-outputs/
+.aistudio/
+*.apk
+*.aab
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*backup*.json
+*workout_history*.csv

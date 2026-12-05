@@ -155,13 +155,20 @@ class GymViewModel(application: Application) : AndroidViewModel(application) {
             sets = detail.sets,
             library = exMap
         )
-        val latestCompletedWeek = fullSessions
+        val activeBlock = core.blocks.firstOrNull { it.isActive } ?: core.blocks.firstOrNull()
+        val activeBlockSessions = if (activeBlock != null) {
+            fullSessions.filter { it.session.blockId == activeBlock.id }
+        } else {
+            fullSessions
+        }
+        val latestCompletedWeek = activeBlockSessions
             .filter { it.session.status == WorkoutStatus.COMPLETED.name }
             .maxOfOrNull { it.session.weekNumber } ?: 1
-        val weekSessions = fullSessions.filter { it.session.weekNumber == latestCompletedWeek }
+        val weekSessions = activeBlockSessions.filter { it.session.weekNumber == latestCompletedWeek }
+        val blockPrefix = activeBlock?.name?.substringBefore(" — ")?.takeIf { it.isNotBlank() } ?: "Active Block"
         val weeklyVol = AnalyticsEngine.computeWeeklyVolume(
             sessions = weekSessions,
-            weekLabel = "Week $latestCompletedWeek (Logged)"
+            weekLabel = "$blockPrefix • Week $latestCompletedWeek (Logged)"
         )
         val fitness = AnalyticsEngine.computeFitnessAnalytics(detail.measurements, fullSessions)
 
@@ -506,11 +513,17 @@ class GymViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun approveNextBlockProposal(proposal: ProposedNextBlock, startDate: LocalDate = LocalDate.now().plusDays(1)) {
+        val validated = GeminiTrainingAnalyst.validateBlockProposal(proposal)
+        validated.onFailure { err ->
+            _snackbar.value = "Cannot save invalid block proposal: ${err.message}"
+            return
+        }
+        val safeProposal = validated.getOrThrow()
         viewModelScope.launch {
-            repository.createApprovedNextBlock(proposal, startDate)
+            repository.createApprovedNextBlock(safeProposal, startDate)
             _proposedNextBlock.value = null
             _nextBlockState.value = AiTaskState.Idle
-            _snackbar.value = "Activated '${proposal.blockName}' (12 sessions scheduled)."
+            _snackbar.value = "Activated '${safeProposal.blockName}' (12 sessions scheduled)."
         }
     }
 
@@ -545,8 +558,17 @@ class GymViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun getExerciseAnalytics(exerciseId: String, exerciseName: String): ExerciseAnalytics {
-        return AnalyticsEngine.computeExerciseAnalytics(exerciseId, exerciseName, uiState.value.sessionsWithDetails)
+    fun getExerciseAnalytics(
+        exerciseId: String,
+        exerciseName: String,
+        selectedEquipment: String? = null
+    ): ExerciseAnalytics {
+        return AnalyticsEngine.computeExerciseAnalytics(
+            exerciseId = exerciseId,
+            exerciseName = exerciseName,
+            allSessions = uiState.value.sessionsWithDetails,
+            selectedEquipmentFilter = selectedEquipment
+        )
     }
 
     fun getProgressionRecommendation(exerciseId: String, equipmentUsed: String): ProgressionRecommendation {

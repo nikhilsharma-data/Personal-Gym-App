@@ -1,6 +1,7 @@
 package com.example.data.local
 
 import androidx.room.Entity
+import androidx.room.Index
 import androidx.room.PrimaryKey
 
 @Entity(tableName = "user_profile")
@@ -89,7 +90,10 @@ data class TrainingBlockEntity(
     val evidenceCitation: String = ""
 )
 
-@Entity(tableName = "workout_sessions")
+@Entity(
+    tableName = "workout_sessions",
+    indices = [Index(value = ["blockId", "scheduledDateEpochDay"])]
+)
 data class WorkoutSessionEntity(
     @PrimaryKey(autoGenerate = true) val id: Long = 0,
     val blockId: Long,
@@ -103,10 +107,14 @@ data class WorkoutSessionEntity(
     val durationMinutes: Int? = null,
     val status: String = "PLANNED", // WorkoutStatus.name
     val notes: String = "",
-    val reducedVolumeApplied: Boolean = false
+    val reducedVolumeApplied: Boolean = false,
+    val updatedAtMillis: Long = 0L
 )
 
-@Entity(tableName = "session_exercises")
+@Entity(
+    tableName = "session_exercises",
+    indices = [Index(value = ["sessionId"])]
+)
 data class SessionExerciseEntity(
     @PrimaryKey(autoGenerate = true) val id: Long = 0,
     val sessionId: Long,
@@ -130,7 +138,10 @@ data class SessionExerciseEntity(
     val notes: String = ""
 )
 
-@Entity(tableName = "workout_sets")
+@Entity(
+    tableName = "workout_sets",
+    indices = [Index(value = ["sessionExerciseId"])]
+)
 data class WorkoutSetEntity(
     @PrimaryKey(autoGenerate = true) val id: Long = 0,
     val sessionExerciseId: Long,
@@ -146,7 +157,10 @@ data class WorkoutSetEntity(
     val notes: String = ""
 )
 
-@Entity(tableName = "readiness_checkins")
+@Entity(
+    tableName = "readiness_checkins",
+    indices = [Index(value = ["dateEpochDay"])]
+)
 data class ReadinessCheckInEntity(
     @PrimaryKey(autoGenerate = true) val id: Long = 0,
     val sessionId: Long? = null,

@@ -24,6 +24,7 @@ class GymRepository(private val dao: GymDao) {
 
     suspend fun ensureSeeded() {
         SeedData.seedIfEmpty(dao)
+        SeedData.syncMissingLibraryExercises(dao)
     }
 
     suspend fun saveProfile(profile: UserProfileEntity) = dao.upsertProfile(profile)
@@ -49,11 +50,13 @@ class GymRepository(private val dao: GymDao) {
 
     suspend fun startWorkout(sessionId: Long) {
         val session = dao.getSessionById(sessionId) ?: return
+        val now = System.currentTimeMillis()
         if (session.status != WorkoutStatus.COMPLETED.name) {
             dao.updateSession(
                 session.copy(
                     status = WorkoutStatus.IN_PROGRESS.name,
-                    startedAtMillis = session.startedAtMillis ?: System.currentTimeMillis()
+                    startedAtMillis = session.startedAtMillis ?: now,
+                    updatedAtMillis = now
                 )
             )
         }
@@ -71,19 +74,25 @@ class GymRepository(private val dao: GymDao) {
                 status = WorkoutStatus.COMPLETED.name,
                 completedAtMillis = session.completedAtMillis ?: now,
                 durationMinutes = elapsedMin,
-                notes = notes ?: session.notes
+                notes = notes ?: session.notes,
+                updatedAtMillis = now
             )
         )
     }
 
     suspend fun updateSessionNotes(sessionId: Long, notes: String) {
         val session = dao.getSessionById(sessionId) ?: return
-        dao.updateSession(session.copy(notes = notes))
+        dao.updateSession(session.copy(notes = notes, updatedAtMillis = System.currentTimeMillis()))
     }
 
     suspend fun rescheduleSession(sessionId: Long, newDate: LocalDate) {
         val session = dao.getSessionById(sessionId) ?: return
-        dao.updateSession(session.copy(scheduledDateEpochDay = newDate.toEpochDay()))
+        dao.updateSession(
+            session.copy(
+                scheduledDateEpochDay = newDate.toEpochDay(),
+                updatedAtMillis = System.currentTimeMillis()
+            )
+        )
     }
 
     suspend fun applyReducedVolume(sessionId: Long) {
@@ -103,7 +112,8 @@ class GymRepository(private val dao: GymDao) {
         dao.updateSession(
             session.copy(
                 reducedVolumeApplied = true,
-                notes = (session.notes + "\n[Reduced-volume readiness option applied]").trim()
+                notes = (session.notes + "\n[Reduced-volume readiness option applied]").trim(),
+                updatedAtMillis = System.currentTimeMillis()
             )
         )
     }
@@ -165,7 +175,12 @@ class GymRepository(private val dao: GymDao) {
         return true
     }
 
-    suspend fun updateSet(set: WorkoutSetEntity) = dao.updateSet(set)
+    suspend fun updateSet(set: WorkoutSetEntity) {
+        dao.updateSet(set)
+        dao.getSessionIdForSessionExercise(set.sessionExerciseId)?.let { sid ->
+            dao.touchSessionUpdatedAt(sid, System.currentTimeMillis())
+        }
+    }
 
     suspend fun removeSet(setId: Long, sessionExerciseId: Long) {
         dao.deleteSet(setId)
@@ -175,9 +190,15 @@ class GymRepository(private val dao: GymDao) {
                 dao.updateSet(s.copy(setNumber = idx + 1))
             }
         }
+        dao.getSessionIdForSessionExercise(sessionExerciseId)?.let { sid ->
+            dao.touchSessionUpdatedAt(sid, System.currentTimeMillis())
+        }
     }
 
-    suspend fun updateSessionExercise(item: SessionExerciseEntity) = dao.updateSessionExercise(item)
+    suspend fun updateSessionExercise(item: SessionExerciseEntity) {
+        dao.updateSessionExercise(item)
+        dao.touchSessionUpdatedAt(item.sessionId, System.currentTimeMillis())
+    }
 
     suspend fun replaceSessionExercise(
         current: SessionExerciseEntity,
@@ -261,6 +282,8 @@ class GymRepository(private val dao: GymDao) {
      * preserving all historical blocks and completed sessions.
      */
     suspend fun createApprovedNextBlock(proposal: ProposedNextBlock, startDate: LocalDate) {
+        val safeProposal = com.example.ai.GeminiTrainingAnalyst.validateBlockProposal(proposal).getOrThrow()
+
         // Mark current active blocks completed/archived without deleting history
         dao.getTrainingBlocksOnce().filter { it.isActive }.forEach { b ->
             dao.updateTrainingBlock(b.copy(isActive = false, status = "COMPLETED"))
@@ -268,20 +291,21 @@ class GymRepository(private val dao: GymDao) {
 
         val blockId = dao.insertTrainingBlock(
             TrainingBlockEntity(
-                name = proposal.blockName,
-                description = proposal.description,
+                name = safeProposal.blockName,
+                description = safeProposal.description,
                 startDateEpochDay = startDate.toEpochDay(),
                 durationWeeks = 4,
                 sessionsPerWeek = 3,
                 isActive = true,
                 status = "ACTIVE",
-                rationale = proposal.rationale,
-                evidenceCitation = "${proposal.evidenceBasis}: ${proposal.citation}"
+                rationale = safeProposal.rationale,
+                evidenceCitation = "${safeProposal.evidenceBasis}: ${safeProposal.citation}"
             )
         )
 
         val exerciseMap = dao.getExercisesOnce().associateBy { it.id }
         val equipment = dao.getEquipmentOnce()
+        val hasConfiguredInventory = equipment.isNotEmpty()
         val availableIds = equipment.filter { it.isAvailable }.map { it.id }.toSet()
         val profile = dao.getProfileOnce()
 
@@ -303,7 +327,8 @@ class GymRepository(private val dao: GymDao) {
                         title = "Full Body $code",
                         scheduledDateEpochDay = date.toEpochDay(),
                         status = WorkoutStatus.PLANNED.name,
-                        notes = proposal.coachingNotes
+                        notes = safeProposal.coachingNotes,
+                        updatedAtMillis = System.currentTimeMillis()
                     )
                 )
 
@@ -311,7 +336,7 @@ class GymRepository(private val dao: GymDao) {
                 exIds.forEachIndexed { idx, exId ->
                     val baseEx = exerciseMap[exId] ?: return@forEachIndexed
                     // Automatically respect unavailable equipment by selecting movement-pattern equivalent
-                    val resolvedEx = if (baseEx.equipmentRequired in availableIds || availableIds.isEmpty()) {
+                    val resolvedEx = if (!hasConfiguredInventory || baseEx.equipmentRequired in availableIds) {
                         baseEx
                     } else {
                         com.example.domain.ExerciseSubstitutionEngine
@@ -322,11 +347,11 @@ class GymRepository(private val dao: GymDao) {
                     val isPrimary = idx < 4 && !resolvedEx.isTimeBased
                     val setsCount = when {
                         resolvedEx.id == "walk_jog" || resolvedEx.id == "stationary_bike" -> 1
-                        isPrimary -> proposal.recommendedSetsPrimary
-                        else -> proposal.recommendedSetsAccessory
+                        isPrimary -> safeProposal.recommendedSetsPrimary
+                        else -> safeProposal.recommendedSetsAccessory
                     }
                     val cardioSec = if (resolvedEx.id == "walk_jog" || resolvedEx.id == "stationary_bike") {
-                        (proposal.cardioStartMinutes + (week - 1) * 2) * 60
+                        (safeProposal.cardioStartMinutes + (week - 1) * 2) * 60
                     } else null
                     val eqName = equipment.find { it.id == resolvedEx.equipmentRequired }?.name
                         ?: resolvedEx.equipmentCategory

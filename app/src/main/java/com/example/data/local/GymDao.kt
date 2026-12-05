@@ -5,6 +5,7 @@ import androidx.room.Delete
 import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
+import androidx.room.Transaction
 import androidx.room.Update
 import kotlinx.coroutines.flow.Flow
 
@@ -81,6 +82,9 @@ interface GymDao {
     @Update
     suspend fun updateSession(session: WorkoutSessionEntity)
 
+    @Query("UPDATE workout_sessions SET updatedAtMillis = :updatedAtMillis WHERE id = :sessionId")
+    suspend fun touchSessionUpdatedAt(sessionId: Long, updatedAtMillis: Long)
+
     @Query("DELETE FROM workout_sessions WHERE id = :sessionId")
     suspend fun deleteSession(sessionId: Long)
 
@@ -96,6 +100,9 @@ interface GymDao {
 
     @Query("SELECT * FROM session_exercises")
     suspend fun getAllSessionExercisesOnce(): List<SessionExerciseEntity>
+
+    @Query("SELECT sessionId FROM session_exercises WHERE id = :sessionExerciseId LIMIT 1")
+    suspend fun getSessionIdForSessionExercise(sessionExerciseId: Long): Long?
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertSessionExercise(item: SessionExerciseEntity): Long
@@ -132,7 +139,7 @@ interface GymDao {
     @Query("SELECT * FROM readiness_checkins ORDER BY dateEpochDay DESC, id DESC")
     fun observeReadinessCheckIns(): Flow<List<ReadinessCheckInEntity>>
 
-    @Query("SELECT * FROM readiness_checkins")
+    @Query("SELECT * FROM readiness_checkins ORDER BY dateEpochDay DESC, id DESC")
     suspend fun getReadinessCheckInsOnce(): List<ReadinessCheckInEntity>
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
@@ -216,4 +223,44 @@ interface GymDao {
 
     @Query("DELETE FROM user_profile")
     suspend fun clearProfile()
+
+    @Transaction
+    suspend fun replaceAllBackupData(
+        profile: UserProfileEntity?,
+        equipment: List<EquipmentItemEntity>,
+        exercisesIfEmpty: List<ExerciseEntity>,
+        trainingBlocks: List<TrainingBlockEntity>,
+        sessions: List<WorkoutSessionEntity>,
+        sessionExercises: List<SessionExerciseEntity>,
+        sets: List<WorkoutSetEntity>,
+        readiness: List<ReadinessCheckInEntity>,
+        measurements: List<BodyMeasurementEntity>,
+        evidenceSources: List<EvidenceSourceEntity>,
+        recommendations: List<AiRecommendationEntity>
+    ) {
+        clearSets()
+        clearSessionExercises()
+        clearSessions()
+        clearTrainingBlocks()
+        clearReadiness()
+        clearMeasurements()
+        clearRecommendations()
+        clearEvidenceSources()
+        clearEquipment()
+        clearProfile()
+
+        if (getExercisesOnce().isEmpty() && exercisesIfEmpty.isNotEmpty()) {
+            upsertAllExercises(exercisesIfEmpty)
+        }
+        profile?.let { upsertProfile(it) }
+        if (equipment.isNotEmpty()) upsertAllEquipment(equipment)
+        trainingBlocks.forEach { insertTrainingBlock(it) }
+        sessions.forEach { insertSession(it) }
+        sessionExercises.forEach { insertSessionExercise(it) }
+        sets.forEach { insertSet(it) }
+        readiness.forEach { insertReadiness(it) }
+        measurements.forEach { insertMeasurement(it) }
+        evidenceSources.forEach { insertEvidenceSource(it) }
+        recommendations.forEach { insertRecommendation(it) }
+    }
 }

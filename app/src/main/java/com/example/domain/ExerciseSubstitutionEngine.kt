@@ -14,7 +14,8 @@ object ExerciseSubstitutionEngine {
 
     /**
      * Suggests movement-pattern equivalent exercises based on:
-     * 1. Same MovementPattern (primary match)
+     * 1. Exact MovementPattern match (required for primary substitutions; falls back to explicit
+     *    similarExerciseIds only if no exact-pattern candidates exist)
      * 2. Overlapping primary target muscles
      * 3. Equipment availability in the user's gym inventory
      * 4. Respecting user's recorded exercisesToAvoid safety limitations
@@ -25,6 +26,7 @@ object ExerciseSubstitutionEngine {
         equipmentInventory: List<EquipmentItemEntity>,
         profile: UserProfileEntity?
     ): List<SubstitutionSuggestion> {
+        val hasConfiguredInventory = equipmentInventory.isNotEmpty()
         val availableIds = equipmentInventory.filter { it.isAvailable }.map { it.id }.toSet()
         val avoidedTerms = profile?.exercisesToAvoid
             ?.split(",", "\n", ";")
@@ -39,26 +41,33 @@ object ExerciseSubstitutionEngine {
             .filter { it.isNotBlank() }
             .toSet()
 
-        return allExercises
-            .filter { candidate ->
-                candidate.id != currentExercise.id &&
-                    avoidedTerms.none { term -> candidate.name.lowercase().contains(term) }
-            }
+        val eligibleCandidates = allExercises.filter { candidate ->
+            candidate.id != currentExercise.id &&
+                avoidedTerms.none { term -> candidate.name.lowercase().contains(term) }
+        }
+
+        val samePatternExists = eligibleCandidates.any {
+            it.movementPattern == currentExercise.movementPattern
+        }
+
+        return eligibleCandidates
             .mapNotNull { candidate ->
                 val samePattern = candidate.movementPattern == currentExercise.movementPattern
                 val candPrimaries = AnalyticsEngine.parseMuscles(candidate.primaryMusclesCsv).toSet()
                 val muscleOverlap = currentPrimaries.intersect(candPrimaries)
                 val isSimilar = candidate.id in explicitSimilar
 
-                if (!samePattern && !isSimilar && muscleOverlap.isEmpty()) return@mapNotNull null
+                // Enforce strict movement-pattern preservation when exact-pattern alternatives exist;
+                // only include explicit similar equivalents if same-pattern or no same-pattern exists.
+                if (!samePattern && (!isSimilar || (samePatternExists && muscleOverlap.isEmpty()))) {
+                    return@mapNotNull null
+                }
 
-                val isAvailable = candidate.equipmentRequired in availableIds ||
-                    availableIds.isEmpty()
+                val isAvailable = !hasConfiguredInventory || candidate.equipmentRequired in availableIds
 
                 val reason = buildString {
                     if (samePattern) append("Exact movement pattern match")
-                    else if (isSimilar) append("Direct movement equivalent")
-                    else append("Shared primary target muscles")
+                    else append("Close movement equivalent")
                     if (muscleOverlap.isNotEmpty()) {
                         append(" • Targets ${muscleOverlap.joinToString(", ") { it.displayName }}")
                     }
@@ -66,7 +75,7 @@ object ExerciseSubstitutionEngine {
                 }
 
                 val score = (if (isAvailable) 100 else 0) +
-                    (if (samePattern) 50 else 0) +
+                    (if (samePattern) 80 else 0) +
                     (if (isSimilar) 30 else 0) +
                     (muscleOverlap.size * 15)
 

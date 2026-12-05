@@ -574,21 +574,53 @@ object AnalyticsEngine {
         val squatPoints = sorted.mapNotNull { m -> m.maxSquats?.let { TrendPoint(m.dateEpochDay, it.toDouble()) } }
         val plankPoints = sorted.mapNotNull { m -> m.plankSeconds?.let { TrendPoint(m.dateEpochDay, it.toDouble()) } }
 
-        val workoutCardioSets = allSessions
+        val completedCardioExercises = allSessions
             .filter { it.session.status == WorkoutStatus.COMPLETED.name }
             .flatMap { it.exercises }
             .filter { !it.sessionExercise.isSkipped && it.libraryExercise?.movementPattern == MovementPattern.CARDIOVASCULAR.name }
+
+        val workoutCardioSets = completedCardioExercises
             .flatMap { it.sets }
             .filter { it.isCompleted }
 
-        val workoutCardioMin = workoutCardioSets.sumOf { (it.durationSeconds ?: 0) / 60.0 }
+        val workoutCardioMin = workoutCardioSets.sumOf { (it.durationSeconds ?: 0).coerceAtLeast(0) / 60.0 }
         val workoutCardioKm = workoutCardioSets.sumOf { it.distanceKm?.takeIf { d -> d.isFinite() && d >= 0.0 } ?: 0.0 }
         val measCardioMin = sorted.sumOf { it.cardioDurationMin?.takeIf { d -> d.isFinite() && d >= 0.0 } ?: 0.0 }
         val measCardioKm = sorted.sumOf { it.cardioDistanceKm?.takeIf { d -> d.isFinite() && d >= 0.0 } ?: 0.0 }
 
         val totalMin = workoutCardioMin + measCardioMin
         val totalKm = workoutCardioKm + measCardioKm
-        val avgPace = if (totalKm > 0.1 && totalMin > 0.0) totalMin / totalKm else null
+
+        // Average run pace MUST only use paired running/walk-jog entries with BOTH valid positive time and distance,
+        // never dividing distance-less sessions or stationary bike time by running distance.
+        val pairedRunWorkoutSets = completedCardioExercises
+            .filterNot { ex ->
+                ex.sessionExercise.exerciseId == "stationary_bike" ||
+                    ex.sessionExercise.exerciseNameSnapshot.contains("bike", ignoreCase = true) ||
+                    ex.sessionExercise.exerciseNameSnapshot.contains("cycl", ignoreCase = true)
+            }
+            .flatMap { it.sets }
+            .filter {
+                it.isCompleted &&
+                    (it.durationSeconds ?: 0) > 0 &&
+                    it.distanceKm != null &&
+                    it.distanceKm.isFinite() &&
+                    it.distanceKm > 0.0
+            }
+        val pairedRunWorkoutMin = pairedRunWorkoutSets.sumOf { it.durationSeconds!! / 60.0 }
+        val pairedRunWorkoutKm = pairedRunWorkoutSets.sumOf { it.distanceKm!! }
+
+        val pairedMeasEntries = sorted.filter { m ->
+            val dMin = m.cardioDurationMin
+            val dKm = m.cardioDistanceKm
+            dMin != null && dMin.isFinite() && dMin > 0.0 && dKm != null && dKm.isFinite() && dKm > 0.0
+        }
+        val pairedMeasMin = pairedMeasEntries.sumOf { it.cardioDurationMin!! }
+        val pairedMeasKm = pairedMeasEntries.sumOf { it.cardioDistanceKm!! }
+
+        val pairedRunMin = pairedRunWorkoutMin + pairedMeasMin
+        val pairedRunKm = pairedRunWorkoutKm + pairedMeasKm
+        val avgPace = if (pairedRunKm >= 0.1 && pairedRunMin > 0.0) pairedRunMin / pairedRunKm else null
 
         return FitnessAnalytics(
             weightPoints = weightPoints,

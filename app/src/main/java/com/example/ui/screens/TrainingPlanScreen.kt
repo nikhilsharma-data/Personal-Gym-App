@@ -180,13 +180,13 @@ fun TrainingPlanScreen(
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                                 Button(
                                     onClick = { showAiBlockPrivacyDialog = true },
-                                    enabled = state.nextBlockState !is AiTaskState.Loading,
+                                    enabled = state.isAiConfigured && state.nextBlockState !is AiTaskState.Loading,
                                     modifier = Modifier.weight(1f).heightIn(min = 48.dp).testTag("propose_next_block_ai")
                                 ) {
                                     if (state.nextBlockState is AiTaskState.Loading) {
                                         CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
                                     } else {
-                                        Text("AI Propose")
+                                        Text(if (state.isAiConfigured) "AI Propose" else "AI Unavailable")
                                     }
                                 }
                                 OutlinedButton(
@@ -195,6 +195,14 @@ fun TrainingPlanScreen(
                                 ) {
                                     Text("Offline Engine")
                                 }
+                            }
+
+                            if (!state.isAiConfigured && state.nextBlockState !is AiTaskState.Error) {
+                                Text(
+                                    text = "Cloud AI proposals require Firebase configuration. Use Offline Engine anytime — all deterministic rules work locally.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
                             }
 
                             if (state.nextBlockState is AiTaskState.Error) {

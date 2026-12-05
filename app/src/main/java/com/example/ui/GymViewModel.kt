@@ -10,6 +10,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.ai.GeminiTrainingAnalyst
 import com.example.ai.ProposedNextBlock
+import com.example.ai.isFirebaseConfigured
 import com.example.data.GymRepository
 import com.example.data.local.*
 import com.example.data.model.RecommendationStatus
@@ -49,9 +50,14 @@ data class GymAppUiState(
     val evidenceSources: List<EvidenceSourceEntity> = emptyList(),
     val recommendations: List<AiRecommendationEntity> = emptyList(),
     val weeklyVolume: WeeklyVolumeAnalytics = WeeklyVolumeAnalytics("", emptyList(), 0, 0, "", emptyMap(), emptyList()),
+    val availableVolumeWeeks: List<Int> = emptyList(),
+    val selectedVolumeWeek: Int = 1,
+    val activeBlockAdherence: AdherenceMetrics = AdherenceMetrics(0, 0, 0, 0.0),
+    val activeBlockTotalSessions: Int = 0,
     val fitnessAnalytics: FitnessAnalytics = FitnessAnalytics(emptyList(), emptyList(), emptyList(), emptyList(), emptyList(), emptyList(), 0.0, 0.0, null, null, null, null, null, null, null, null, null),
     val activeSessionId: Long? = null,
     val restTimer: RestTimerState = RestTimerState(),
+    val isAiConfigured: Boolean = false,
     val aiAnalysisState: AiTaskState = AiTaskState.Idle,
     val proposedNextBlock: ProposedNextBlock? = null,
     val nextBlockState: AiTaskState = AiTaskState.Idle,
@@ -87,12 +93,14 @@ class GymViewModel(application: Application) : AndroidViewModel(application) {
     private val analyst = GeminiTrainingAnalyst()
 
     private val _activeSessionId = MutableStateFlow<Long?>(null)
+    private val _selectedVolumeWeek = MutableStateFlow<Int?>(null)
     private val _restTimer = MutableStateFlow(RestTimerState())
     private val _aiAnalysisState = MutableStateFlow<AiTaskState>(AiTaskState.Idle)
     private val _nextBlockState = MutableStateFlow<AiTaskState>(AiTaskState.Idle)
     private val _proposedNextBlock = MutableStateFlow<ProposedNextBlock?>(null)
     private val _snackbar = MutableStateFlow<String?>(null)
     private val _isSeeded = MutableStateFlow(false)
+    private val firebaseConfigured: Boolean = isFirebaseConfigured(application)
 
     private var timerJob: Job? = null
 
@@ -137,9 +145,10 @@ class GymViewModel(application: Application) : AndroidViewModel(application) {
         _aiAnalysisState,
         _nextBlockState,
         _proposedNextBlock,
-        _snackbar
-    ) { aiState, blockState, proposed, snack ->
-        AiBundle(aiState, blockState, proposed, snack)
+        _snackbar,
+        _selectedVolumeWeek
+    ) { aiState, blockState, proposed, snack, selectedWeek ->
+        AiBundle(aiState, blockState, proposed, snack, selectedWeek)
     }
 
     val uiState: StateFlow<GymAppUiState> = combine(
@@ -161,15 +170,23 @@ class GymViewModel(application: Application) : AndroidViewModel(application) {
         } else {
             fullSessions
         }
+        val availableWeeks = activeBlockSessions
+            .map { it.session.weekNumber }
+            .distinct()
+            .sorted()
         val latestCompletedWeek = activeBlockSessions
             .filter { it.session.status == WorkoutStatus.COMPLETED.name }
-            .maxOfOrNull { it.session.weekNumber } ?: 1
-        val weekSessions = activeBlockSessions.filter { it.session.weekNumber == latestCompletedWeek }
+            .maxOfOrNull { it.session.weekNumber } ?: availableWeeks.firstOrNull() ?: 1
+        val effectiveVolumeWeek = ai.selectedVolumeWeek
+            ?.takeIf { it in availableWeeks }
+            ?: latestCompletedWeek
+        val weekSessions = activeBlockSessions.filter { it.session.weekNumber == effectiveVolumeWeek }
         val blockPrefix = activeBlock?.name?.substringBefore(" — ")?.takeIf { it.isNotBlank() } ?: "Active Block"
         val weeklyVol = AnalyticsEngine.computeWeeklyVolume(
             sessions = weekSessions,
-            weekLabel = "$blockPrefix • Week $latestCompletedWeek (Logged)"
+            weekLabel = "$blockPrefix • Week $effectiveVolumeWeek (Logged)"
         )
+        val activeAdherence = AnalyticsEngine.computeAdherence(activeBlockSessions)
         val fitness = AnalyticsEngine.computeFitnessAnalytics(detail.measurements, fullSessions)
 
         GymAppUiState(
@@ -185,9 +202,14 @@ class GymViewModel(application: Application) : AndroidViewModel(application) {
             evidenceSources = detail.evidence,
             recommendations = meta.recommendations,
             weeklyVolume = weeklyVol,
+            availableVolumeWeeks = availableWeeks,
+            selectedVolumeWeek = effectiveVolumeWeek,
+            activeBlockAdherence = activeAdherence,
+            activeBlockTotalSessions = activeBlockSessions.size,
             fitnessAnalytics = fitness,
             activeSessionId = meta.activeSessionId,
             restTimer = meta.restTimer,
+            isAiConfigured = firebaseConfigured,
             aiAnalysisState = ai.aiAnalysisState,
             proposedNextBlock = ai.proposedNextBlock,
             nextBlockState = ai.nextBlockState,
@@ -196,8 +218,12 @@ class GymViewModel(application: Application) : AndroidViewModel(application) {
     }.stateIn(
         scope = viewModelScope,
         started = SharingStarted.WhileSubscribed(5000),
-        initialValue = GymAppUiState()
+        initialValue = GymAppUiState(isAiConfigured = firebaseConfigured)
     )
+
+    fun selectVolumeWeek(week: Int) {
+        _selectedVolumeWeek.value = week
+    }
 
     fun clearSnackbar() { _snackbar.value = null }
 
@@ -445,6 +471,12 @@ class GymViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun runAiCoachingAnalysis() {
+        if (!firebaseConfigured && !isFirebaseConfigured(getApplication())) {
+            _aiAnalysisState.value = AiTaskState.Error(
+                "Cloud AI is unavailable because Firebase is not configured for this build. Offline logging, progression, and analytics remain fully available."
+            )
+            return
+        }
         val st = uiState.value
         viewModelScope.launch {
             _aiAnalysisState.value = AiTaskState.Loading
@@ -489,6 +521,13 @@ class GymViewModel(application: Application) : AndroidViewModel(application) {
                 coachingNotes = "Apply double progression within target rep ranges (1–3 RIR). Increase load only after achieving upper rep targets cleanly."
             )
             _nextBlockState.value = AiTaskState.Success("Offline deterministic block proposal ready for your review.")
+            return
+        }
+
+        if (!firebaseConfigured && !isFirebaseConfigured(getApplication())) {
+            _nextBlockState.value = AiTaskState.Error(
+                "Cloud AI is unavailable because Firebase is not configured for this build. Use Offline Engine to build your next block locally."
+            )
             return
         }
 
@@ -613,6 +652,7 @@ class GymViewModel(application: Application) : AndroidViewModel(application) {
         val aiAnalysisState: AiTaskState,
         val nextBlockState: AiTaskState,
         val proposedNextBlock: ProposedNextBlock?,
-        val snackbarMessage: String?
+        val snackbarMessage: String?,
+        val selectedVolumeWeek: Int?
     )
 }

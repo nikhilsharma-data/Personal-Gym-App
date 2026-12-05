@@ -149,14 +149,25 @@ class GymRepository(private val dao: GymDao) {
     }
 
     suspend fun copyPreviousWorkoutExercise(sessionExerciseId: Long, currentSessionId: Long, exerciseId: String): Boolean {
+        val currentSe = dao.getSessionExercisesOnce(currentSessionId).firstOrNull { it.id == sessionExerciseId }
         val allSessions = dao.getSessionsOnce()
             .filter { it.status == WorkoutStatus.COMPLETED.name && it.id != currentSessionId }
             .sortedByDescending { it.scheduledDateEpochDay }
 
         val allSe = dao.getAllSessionExercisesOnce()
-        val prevMatch = allSessions.firstNotNullOfOrNull { s ->
+        // Prefer matching the exact same equipment first; if only a different machine exists, never copy weightKg across machines
+        val sameEquipmentMatch = allSessions.firstNotNullOfOrNull { s ->
+            allSe.firstOrNull {
+                it.sessionId == s.id &&
+                    it.exerciseId == exerciseId &&
+                    !it.isSkipped &&
+                    (currentSe == null || it.equipmentUsed.trim().equals(currentSe.equipmentUsed.trim(), ignoreCase = true))
+            }
+        }
+        val prevMatch = sameEquipmentMatch ?: allSessions.firstNotNullOfOrNull { s ->
             allSe.firstOrNull { it.sessionId == s.id && it.exerciseId == exerciseId && !it.isSkipped }
         } ?: return false
+        val sameEquipment = currentSe == null || prevMatch.equipmentUsed.trim().equals(currentSe.equipmentUsed.trim(), ignoreCase = true)
 
         val prevSets = dao.getSetsForSessionExercise(prevMatch.id).filter { !it.isWarmup }
         if (prevSets.isEmpty()) return false
@@ -168,10 +179,12 @@ class GymRepository(private val dao: GymDao) {
                     id = 0,
                     sessionExerciseId = sessionExerciseId,
                     setNumber = index + 1,
+                    weightKg = if (sameEquipment) set.weightKg else null,
                     isCompleted = false
                 )
             )
         }
+        dao.touchSessionUpdatedAt(currentSessionId, System.currentTimeMillis())
         return true
     }
 
@@ -205,19 +218,54 @@ class GymRepository(private val dao: GymDao) {
         replacement: ExerciseEntity,
         equipmentName: String
     ) {
+        val existingSets = dao.getSetsForSessionExercise(current.id)
+            .filter { !it.isWarmup }
+            .sortedBy { it.setNumber }
+        val isCardioMinutes = com.example.domain.ExerciseDurationUnits.usesMinutesForDuration(replacement)
+        val newTargetSets = if (isCardioMinutes) {
+            1
+        } else {
+            existingSets.size.takeIf { it > 0 } ?: current.targetSets.coerceAtLeast(1)
+        }
+
         dao.updateSessionExercise(
             current.copy(
                 exerciseId = replacement.id,
                 exerciseNameSnapshot = replacement.name,
                 equipmentUsed = equipmentName,
                 replacedFromExerciseName = current.replacedFromExerciseName ?: current.exerciseNameSnapshot,
+                targetSets = newTargetSets,
                 targetRepMin = replacement.defaultRepMin,
                 targetRepMax = replacement.defaultRepMax,
                 defaultRestSeconds = replacement.defaultRestSeconds,
+                isCompleted = false,
                 isSkipped = false,
-                skipReason = ""
+                skipReason = "",
+                painOrDiscomfort = "",
+                painSeverity = 0
             )
         )
+
+        // Reset sets to prevent incompatible weights, reps, duration, or distance from carrying over across exercises/machines
+        dao.deleteSetsForSessionExercise(current.id)
+        val defaultDurationSec = com.example.domain.ExerciseDurationUnits.defaultDurationSeconds(replacement)
+        for (i in 1..newTargetSets) {
+            dao.insertSet(
+                WorkoutSetEntity(
+                    sessionExerciseId = current.id,
+                    setNumber = i,
+                    weightKg = null,
+                    reps = if (replacement.isTimeBased) null else replacement.defaultRepMin,
+                    durationSeconds = defaultDurationSec,
+                    distanceKm = null,
+                    rir = null,
+                    restSeconds = null,
+                    isCompleted = false,
+                    isWarmup = false
+                )
+            )
+        }
+        dao.touchSessionUpdatedAt(current.sessionId, System.currentTimeMillis())
     }
 
     suspend fun addExerciseToSession(sessionId: Long, exercise: ExerciseEntity, equipmentName: String) {
@@ -235,6 +283,7 @@ class GymRepository(private val dao: GymDao) {
                 defaultRestSeconds = exercise.defaultRestSeconds
             )
         )
+        val defaultDurationSec = com.example.domain.ExerciseDurationUnits.defaultDurationSeconds(exercise)
         for (i in 1..exercise.defaultSets) {
             dao.insertSet(
                 WorkoutSetEntity(
@@ -242,10 +291,11 @@ class GymRepository(private val dao: GymDao) {
                     setNumber = i,
                     weightKg = null,
                     reps = if (exercise.isTimeBased) null else exercise.defaultRepMin,
-                    durationSeconds = if (exercise.isTimeBased) exercise.defaultRepMin else null
+                    durationSeconds = defaultDurationSec
                 )
             )
         }
+        dao.touchSessionUpdatedAt(sessionId, System.currentTimeMillis())
     }
 
     suspend fun saveReadiness(checkIn: ReadinessCheckInEntity) = dao.insertReadiness(checkIn)
@@ -344,13 +394,14 @@ class GymRepository(private val dao: GymDao) {
                             .firstOrNull { it.equipmentAvailable }?.exercise ?: baseEx
                     }
 
+                    val isCardioMinutes = com.example.domain.ExerciseDurationUnits.usesMinutesForDuration(resolvedEx)
                     val isPrimary = idx < 4 && !resolvedEx.isTimeBased
                     val setsCount = when {
-                        resolvedEx.id == "walk_jog" || resolvedEx.id == "stationary_bike" -> 1
+                        isCardioMinutes -> 1
                         isPrimary -> safeProposal.recommendedSetsPrimary
                         else -> safeProposal.recommendedSetsAccessory
                     }
-                    val cardioSec = if (resolvedEx.id == "walk_jog" || resolvedEx.id == "stationary_bike") {
+                    val cardioSec = if (isCardioMinutes) {
                         (safeProposal.cardioStartMinutes + (week - 1) * 2) * 60
                     } else null
                     val eqName = equipment.find { it.id == resolvedEx.equipmentRequired }?.name
@@ -379,7 +430,7 @@ class GymRepository(private val dao: GymDao) {
                                 setNumber = s,
                                 weightKg = null,
                                 reps = if (resolvedEx.isTimeBased) null else resolvedEx.defaultRepMin,
-                                durationSeconds = cardioSec ?: if (resolvedEx.isTimeBased) resolvedEx.defaultRepMin else null
+                                durationSeconds = cardioSec ?: com.example.domain.ExerciseDurationUnits.defaultDurationSeconds(resolvedEx)
                             )
                         )
                     }

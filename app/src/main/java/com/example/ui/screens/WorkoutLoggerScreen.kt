@@ -13,6 +13,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.MenuBook
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -281,7 +282,12 @@ fun WorkoutLoggerScreen(
 
             // Exercise Logging Cards
             items(activeSession.exercises, key = { it.sessionExercise.id }) { item ->
-                val progression = remember(item.sessionExercise.exerciseId, item.sessionExercise.equipmentUsed, state.completedSessions.size) {
+                val progression = remember(
+                    item.sessionExercise.exerciseId,
+                    item.sessionExercise.equipmentUsed,
+                    state.sessionsWithDetails,
+                    state.readinessCheckIns
+                ) {
                     viewModel.getProgressionRecommendation(item.sessionExercise.exerciseId, item.sessionExercise.equipmentUsed)
                 }
                 ExerciseLogCard(
@@ -575,6 +581,7 @@ private fun ExerciseLogCard(
 ) {
     val se = item.sessionExercise
     val isTimeBased = item.libraryExercise?.isTimeBased == true
+    val useMinutesForDuration = ExerciseDurationUnits.usesMinutesForDuration(item.libraryExercise)
     var showMeta by remember { mutableStateOf(false) }
     var showProgression by remember { mutableStateOf(false) }
 
@@ -612,7 +619,7 @@ private fun ExerciseLogCard(
                         }
                     }
                     Text(
-                        text = "${se.equipmentUsed}  •  ${se.targetSets} × ${se.targetRepMin}–${se.targetRepMax}${if (item.libraryExercise?.isPerSide == true) "/side" else if (isTimeBased) "s" else " reps"}",
+                        text = "${se.equipmentUsed}  •  ${se.targetSets} × ${se.targetRepMin}–${se.targetRepMax}${ExerciseDurationUnits.targetRangeSuffix(item.libraryExercise)}",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -632,7 +639,7 @@ private fun ExerciseLogCard(
                         .background(MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.5f))
                         .testTag("form_guide_${se.id}")
                 ) {
-                    Icon(Icons.Default.MenuBook, contentDescription = "Form instructions", tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(20.dp))
+                    Icon(Icons.AutoMirrored.Filled.MenuBook, contentDescription = "Form instructions", tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(20.dp))
                 }
             }
 
@@ -705,9 +712,12 @@ private fun ExerciseLogCard(
                     Text("KG", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center, modifier = Modifier.weight(1.2f))
                     Text("REPS", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center, modifier = Modifier.weight(1f))
                     Text("RIR", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center, modifier = Modifier.weight(0.85f))
-                } else {
-                    Text("TIME", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center, modifier = Modifier.weight(1.5f))
+                } else if (useMinutesForDuration) {
+                    Text("MIN", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center, modifier = Modifier.weight(1.5f))
                     Text("KM", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center, modifier = Modifier.weight(1.2f))
+                } else {
+                    Text("SEC", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center, modifier = Modifier.weight(1.5f))
+                    Text("KG", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center, modifier = Modifier.weight(1.2f))
                 }
                 Spacer(Modifier.width(78.dp))
             }
@@ -718,6 +728,7 @@ private fun ExerciseLogCard(
                     TabularSetRow(
                         set = set,
                         isTimeBased = isTimeBased,
+                        useMinutesForDuration = useMinutesForDuration,
                         onChange = { updated, startTimer -> onUpdateSet(updated, startTimer) },
                         onRemove = { onRemoveSet(set.id) }
                     )
@@ -849,16 +860,17 @@ private fun ExerciseLogCard(
 private fun TabularSetRow(
     set: WorkoutSetEntity,
     isTimeBased: Boolean,
+    useMinutesForDuration: Boolean,
     onChange: (WorkoutSetEntity, Boolean) -> Unit,
     onRemove: () -> Unit
 ) {
     var weightText by remember(set.id, set.weightKg) {
         mutableStateOf(set.weightKg?.let { AnalyticsEngine.formatKg(it) } ?: "")
     }
-    var repsText by remember(set.id, set.reps, set.durationSeconds) {
+    var repsText by remember(set.id, set.reps, set.durationSeconds, isTimeBased, useMinutesForDuration) {
         mutableStateOf(
             if (isTimeBased) {
-                set.durationSeconds?.let { if (it >= 120) (it / 60).toString() else it.toString() } ?: ""
+                ExerciseDurationUnits.displayDurationInput(set.durationSeconds, useMinutesForDuration)
             } else {
                 set.reps?.toString() ?: ""
             }
@@ -926,34 +938,46 @@ private fun TabularSetRow(
                 modifier = Modifier.weight(0.85f)
             )
         } else {
-            val isLongCardio = (set.durationSeconds ?: 0) >= 120
             CompactNumberPill(
                 value = repsText,
-                placeholder = if (isLongCardio) "min" else "sec",
+                placeholder = if (useMinutesForDuration) "min" else "sec",
                 keyboardType = KeyboardType.Number,
                 onValueChange = { input ->
                     val cleaned = input.filter { it.isDigit() }
                     repsText = cleaned
-                    val num = cleaned.toIntOrNull()
-                    val sec = if (num != null && isLongCardio) num * 60 else num
+                    val sec = ExerciseDurationUnits.parseDurationInputToSeconds(cleaned, useMinutesForDuration)
                     onChange(set.copy(durationSeconds = sec), false)
                 },
                 modifier = Modifier.weight(1.5f)
             )
-            var distText by remember(set.id, set.distanceKm) {
-                mutableStateOf(set.distanceKm?.let { AnalyticsEngine.formatKg(it) } ?: "")
+            if (useMinutesForDuration) {
+                var distText by remember(set.id, set.distanceKm) {
+                    mutableStateOf(set.distanceKm?.let { AnalyticsEngine.formatKg(it) } ?: "")
+                }
+                CompactNumberPill(
+                    value = distText,
+                    placeholder = "—",
+                    keyboardType = KeyboardType.Decimal,
+                    onValueChange = { input ->
+                        val cleaned = input.filter { it.isDigit() || it == '.' }
+                        distText = cleaned
+                        onChange(set.copy(distanceKm = cleaned.toDoubleOrNull()), false)
+                    },
+                    modifier = Modifier.weight(1.2f)
+                )
+            } else {
+                CompactNumberPill(
+                    value = weightText,
+                    placeholder = "—",
+                    keyboardType = KeyboardType.Decimal,
+                    onValueChange = { input ->
+                        val cleaned = input.filter { it.isDigit() || it == '.' }
+                        weightText = cleaned
+                        onChange(set.copy(weightKg = cleaned.toDoubleOrNull()), false)
+                    },
+                    modifier = Modifier.weight(1.2f)
+                )
             }
-            CompactNumberPill(
-                value = distText,
-                placeholder = "—",
-                keyboardType = KeyboardType.Decimal,
-                onValueChange = { input ->
-                    val cleaned = input.filter { it.isDigit() || it == '.' }
-                    distText = cleaned
-                    onChange(set.copy(distanceKm = cleaned.toDoubleOrNull()), false)
-                },
-                modifier = Modifier.weight(1.2f)
-            )
         }
 
         // Large 44dp circular check toggle

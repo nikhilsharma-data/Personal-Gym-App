@@ -537,9 +537,11 @@ class GeminiTrainingAnalyst(
         }
     }
 
-    private fun userFriendlyErrorMessage(e: Exception, defaultMsg: String): String {
+    internal fun userFriendlyErrorMessage(e: Exception, defaultMsg: String): String {
         val msg = e.message.orEmpty().lowercase()
         return when {
+            "default firebaseapp is not initialized" in msg || "firebaseapp" in msg && "not initialized" in msg ->
+                "Cloud AI is unavailable because Firebase is not configured for this build. Offline logging, progression, and analytics remain fully available."
             e is QuotaExceededException || "quota" in msg || "429" in msg || "rate limit" in msg ->
                 "AI service quota is temporarily reached. Please try again later; offline logging and deterministic analytics remain available."
             e is RequestTimeoutException || "deadline exceeded" in msg ->

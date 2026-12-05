@@ -7,6 +7,8 @@ import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.layout.*
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.DirectionsRun
+import androidx.compose.material.icons.automirrored.filled.EventNote
+import androidx.compose.material.icons.automirrored.filled.MenuBook
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -43,8 +45,8 @@ private val ALL_DESTINATIONS = listOf(
     AppDestination("calendar", "Workout Calendar", "Calendar", Icons.Default.CalendarMonth),
     AppDestination("history", "Workout History", "History", Icons.Default.History),
     AppDestination("analytics", "Progress Analytics", "Analytics", Icons.Default.Insights, inBottomBar = true),
-    AppDestination("library", "Exercise Library", "Library", Icons.Default.MenuBook, inBottomBar = true),
-    AppDestination("plan", "Training Plan", "Plan", Icons.Default.EventNote, inBottomBar = true),
+    AppDestination("library", "Exercise Library", "Library", Icons.AutoMirrored.Filled.MenuBook, inBottomBar = true),
+    AppDestination("plan", "Training Plan", "Plan", Icons.AutoMirrored.Filled.EventNote, inBottomBar = true),
     AppDestination("measurements", "Body Measurements", "Body", Icons.AutoMirrored.Filled.DirectionsRun),
     AppDestination("settings", "Settings & Data Backup", "Settings", Icons.Default.Settings)
 )

@@ -342,14 +342,15 @@ object SeedData {
         // Gradual evidence-based volume ramp: Weeks 1-2 use 2 sets; Weeks 3-4 progress primary compounds to 3 sets
         exIds.forEachIndexed { idx, exId ->
             val ex = exercises[exId] ?: return@forEachIndexed
+            val isCardioMinutes = com.example.domain.ExerciseDurationUnits.usesMinutesForDuration(ex)
             val isPrimaryCompound = idx < 4 && !ex.isTimeBased
             val plannedSets = when {
-                ex.id == "walk_jog" -> 1
+                isCardioMinutes -> 1
                 weekNumber >= 3 && isPrimaryCompound -> 3
                 else -> 2
             }
             val cardioSec = when {
-                ex.id != "walk_jog" -> null
+                !isCardioMinutes -> null
                 weekNumber == 1 -> 720 // 12 min
                 weekNumber == 2 -> 900 // 15 min
                 weekNumber == 3 -> 1080 // 18 min
@@ -380,7 +381,7 @@ object SeedData {
                         setNumber = s,
                         weightKg = null,
                         reps = if (ex.isTimeBased) null else ex.defaultRepMin,
-                        durationSeconds = cardioSec ?: if (ex.isTimeBased) ex.defaultRepMin else null,
+                        durationSeconds = cardioSec ?: com.example.domain.ExerciseDurationUnits.defaultDurationSeconds(ex),
                         rir = null,
                         isCompleted = false
                     )

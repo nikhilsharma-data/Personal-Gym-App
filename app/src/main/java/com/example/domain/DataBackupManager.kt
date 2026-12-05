@@ -304,14 +304,20 @@ object DataBackupManager {
             }
         }.orEmpty()
 
+        val validBlockIds = trainingBlocks.map { it.id }.toSet()
+
         val sessionsArr = root.getJSONArray("sessions")
         val sessions = (0 until sessionsArr.length()).map { i ->
             val o = sessionsArr.getJSONObject(i)
+            val blockId = o.getLong("blockId")
+            if (blockId !in validBlockIds) {
+                throw IllegalArgumentException("Backup integrity error: session references missing blockId=$blockId.")
+            }
             val started = o.optNullableLong("startedAtMillis")
             val completed = o.optNullableLong("completedAtMillis")
             WorkoutSessionEntity(
                 id = o.getLong("id"),
-                blockId = o.getLong("blockId"),
+                blockId = blockId,
                 sessionNumber = o.optInt("sessionNumber", i + 1),
                 weekNumber = o.optInt("weekNumber", 1),
                 templateCode = o.optString("templateCode", "A"),
@@ -332,7 +338,7 @@ object DataBackupManager {
             (0 until arr.length()).map { i ->
                 val o = arr.getJSONObject(i)
                 val sessionId = o.getLong("sessionId")
-                if (validSessionIds.isNotEmpty() && sessionId !in validSessionIds) {
+                if (sessionId !in validSessionIds) {
                     throw IllegalArgumentException("Backup integrity error: session exercise references missing sessionId=$sessionId.")
                 }
                 SessionExerciseEntity(
@@ -365,7 +371,7 @@ object DataBackupManager {
             (0 until arr.length()).map { i ->
                 val o = arr.getJSONObject(i)
                 val seId = o.getLong("sessionExerciseId")
-                if (validSeIds.isNotEmpty() && seId !in validSeIds) {
+                if (seId !in validSeIds) {
                     throw IllegalArgumentException("Backup integrity error: set references missing sessionExerciseId=$seId.")
                 }
                 val parsedWeight = o.optNullableDouble("weightKg")?.takeIf { it.isFinite() && it >= 0.0 }
@@ -389,9 +395,13 @@ object DataBackupManager {
         val readiness = root.optJSONArray("readiness")?.let { arr ->
             (0 until arr.length()).map { i ->
                 val o = arr.getJSONObject(i)
+                val linkedSessionId = o.optNullableLong("sessionId")
+                if (linkedSessionId != null && linkedSessionId !in validSessionIds) {
+                    throw IllegalArgumentException("Backup integrity error: readiness check-in references missing sessionId=$linkedSessionId.")
+                }
                 ReadinessCheckInEntity(
                     id = o.getLong("id"),
-                    sessionId = o.optNullableLong("sessionId"),
+                    sessionId = linkedSessionId,
                     dateEpochDay = o.getLong("dateEpochDay"),
                     energyLevel = o.optInt("energyLevel", 7).coerceIn(1, 10),
                     sleepHours = o.optDouble("sleepHours", 7.5).coerceIn(0.0, 24.0),
@@ -545,7 +555,13 @@ object DataBackupManager {
     }
 
     private fun csvEscape(raw: String): String {
-        val clean = raw.replace("\"", "\"\"").replace("\n", " ")
+        val flattened = raw.replace("\r", " ").replace("\n", " ")
+        val neutralized = if (flattened.isNotEmpty() && flattened[0] in charArrayOf('=', '+', '-', '@', '\t')) {
+            "'$flattened"
+        } else {
+            flattened
+        }
+        val clean = neutralized.replace("\"", "\"\"")
         return if (clean.contains(",") || clean.contains("\"")) "\"$clean\"" else clean
     }
 

@@ -51,8 +51,9 @@ fun DashboardScreen(
         val d = LocalDate.ofEpochDay(it.session.scheduledDateEpochDay)
         d.month == today.month && d.year == today.year
     }
-    val completedTotal = state.completedSessions.size
-    val totalScheduled = state.sessionsWithDetails.size.coerceAtLeast(1)
+    val adherence = state.activeBlockAdherence
+    val completedInBlock = adherence.completedSessions
+    val totalBlockSessions = state.activeBlockTotalSessions.coerceAtLeast(1)
     val currentWeek = nextPlanned?.session?.weekNumber
         ?: state.completedSessions.firstOrNull()?.session?.weekNumber ?: 1
 
@@ -79,13 +80,17 @@ fun DashboardScreen(
                         color = MaterialTheme.colorScheme.onBackground
                     )
                     Text(
-                        text = "$completedTotal / $totalScheduled done",
+                        text = if (adherence.dueSessions > 0) {
+                            "$completedInBlock / $totalBlockSessions done • ${adherence.adherencePercent.toInt()}% adherence"
+                        } else {
+                            "$completedInBlock / $totalBlockSessions done"
+                        },
                         style = MaterialTheme.typography.labelMedium.copy(fontFamily = MonoFontFamily),
                         color = MaterialTheme.colorScheme.primary
                     )
                 }
                 LinearProgressIndicator(
-                    progress = { (completedTotal.toFloat() / totalScheduled).coerceIn(0f, 1f) },
+                    progress = { (completedInBlock.toFloat() / totalBlockSessions).coerceIn(0f, 1f) },
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(6.dp)
@@ -424,11 +429,15 @@ fun DashboardScreen(
         item {
             SectionHeader(
                 title = "Training Analyst",
-                subtitle = "Evidence-based guidance from your logs",
+                subtitle = if (state.isAiConfigured) {
+                    "Evidence-based guidance from your logs"
+                } else {
+                    "Cloud AI unavailable — Firebase configuration required"
+                },
                 action = {
                     FilledTonalButton(
                         onClick = { showPrivacyDialog = true },
-                        enabled = state.aiAnalysisState !is AiTaskState.Loading,
+                        enabled = state.isAiConfigured && state.aiAnalysisState !is AiTaskState.Loading,
                         shape = RoundedCornerShape(12.dp),
                         modifier = Modifier
                             .heightIn(min = 44.dp)
@@ -441,7 +450,7 @@ fun DashboardScreen(
                         } else {
                             Icon(Icons.Default.AutoAwesome, contentDescription = null, modifier = Modifier.size(17.dp))
                             Spacer(Modifier.width(6.dp))
-                            Text("Analyze")
+                            Text(if (state.isAiConfigured) "Analyze" else "Unavailable")
                         }
                     }
                 }
@@ -451,6 +460,21 @@ fun DashboardScreen(
         if (state.aiAnalysisState is AiTaskState.Error) {
             item {
                 SafetyAlertBanner(state.aiAnalysisState.message)
+            }
+        } else if (!state.isAiConfigured) {
+            item {
+                Surface(
+                    shape = MaterialTheme.shapes.small,
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = "Cloud AI analysis is unavailable because Firebase is not configured in this build. Deterministic progression, analytics, and offline block proposals continue to work locally.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(12.dp)
+                    )
+                }
             }
         }
 

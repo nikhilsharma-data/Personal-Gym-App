@@ -9,6 +9,8 @@ import com.example.ai.AiTextExecutor
 import com.example.ai.GeminiTrainingAnalyst
 import com.example.ai.ProposedNextBlock
 import com.example.ai.TransientAiServiceException
+import com.example.ai.configureAppCheck
+import org.json.JSONObject
 import com.example.data.GymRepository
 import com.example.data.local.*
 import com.example.data.model.WorkoutStatus
@@ -551,5 +553,191 @@ class GymCompanionDatabaseAndAiTest {
     fun configuredAiModelIdentifiers_matchSupportedFirebaseAiLogicModels() {
         assertEquals("gemini-4-hydrogen", GeminiTrainingAnalyst.PRIMARY_MODEL_NAME)
         assertEquals("gemini-3.5-flash-lite", GeminiTrainingAnalyst.FALLBACK_MODEL_NAME)
+    }
+
+    // -------------------------------------------------------------------------
+    // Regression Tests (P0 / P1 Audit Fixes)
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun addExerciseToSession_cardioUsesMinuteDefaultsAndPlankUsesSeconds() = runTest {
+        val db = createInMemoryDb()
+        try {
+            val dao = db.gymDao()
+            val repo = GymRepository(dao)
+            repo.ensureSeeded()
+            val exById = SeedExercises.all.associateBy { it.id }
+            val session = dao.getSessionsOnce().first { it.status == WorkoutStatus.PLANNED.name }
+
+            repo.addExerciseToSession(session.id, exById["walk_jog"]!!, "Treadmill / Track")
+            repo.addExerciseToSession(session.id, exById["stationary_bike"]!!, "Stationary Bike")
+            repo.addExerciseToSession(session.id, exById["front_plank"]!!, "Bodyweight / Mat")
+
+            val addedExercises = dao.getSessionExercisesOnce(session.id)
+            val walkEx = addedExercises.last { it.exerciseId == "walk_jog" }
+            val bikeEx = addedExercises.last { it.exerciseId == "stationary_bike" }
+            val plankEx = addedExercises.last { it.exerciseId == "front_plank" }
+
+            val walkSets = dao.getSetsForSessionExercise(walkEx.id)
+            assertEquals(1, walkSets.size)
+            assertEquals(720, walkSets.first().durationSeconds)
+            assertNull(walkSets.first().reps)
+            assertNull(walkSets.first().weightKg)
+
+            val bikeSets = dao.getSetsForSessionExercise(bikeEx.id)
+            assertEquals(1, bikeSets.size)
+            assertEquals(720, bikeSets.first().durationSeconds)
+            assertNull(bikeSets.first().reps)
+
+            val plankSets = dao.getSetsForSessionExercise(plankEx.id)
+            assertTrue(plankSets.isNotEmpty())
+            assertEquals(30, plankSets.first().durationSeconds)
+            assertNull(plankSets.first().reps)
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
+    fun replaceSessionExercise_sanitizesIncompatibleWeightsAndConvertsModality_andCopyIsolatesMachines() = runTest {
+        val db = createInMemoryDb()
+        try {
+            val dao = db.gymDao()
+            val repo = GymRepository(dao)
+            repo.ensureSeeded()
+            val exById = SeedExercises.all.associateBy { it.id }
+
+            val plannedSessions = dao.getSessionsOnce().filter { it.status == WorkoutStatus.PLANNED.name }
+            val s1 = plannedSessions.first { s -> dao.getSessionExercisesOnce(s.id).any { it.exerciseId == "leg_press" } }
+            val s2 = plannedSessions.first { it.id != s1.id }
+
+            // 1. Log weighted Leg Press on s1 then swap to Dumbbell Split Squat -> weights/RIR/completion cleared
+            val legPressSe = dao.getSessionExercisesOnce(s1.id).first { it.exerciseId == "leg_press" }
+            val lpSets = dao.getSetsForSessionExercise(legPressSe.id)
+            lpSets.forEach { repo.updateSet(it.copy(weightKg = 95.0, reps = 11, rir = 2, isCompleted = true)) }
+
+            repo.replaceSessionExercise(legPressSe, exById["dumbbell_split_squat"]!!, "Dumbbells")
+            val updatedSe = dao.getSessionExercisesOnce(s1.id).first { it.id == legPressSe.id }
+            assertEquals("dumbbell_split_squat", updatedSe.exerciseId)
+            assertEquals("Leg Press", updatedSe.replacedFromExerciseName)
+            assertFalse(updatedSe.isCompleted)
+
+            val splitSquatSets = dao.getSetsForSessionExercise(legPressSe.id)
+            assertEquals(lpSets.size, splitSquatSets.size)
+            assertTrue("Swapped exercise must clear incompatible old weights", splitSquatSets.all { it.weightKg == null })
+            assertTrue("Swapped exercise must clear old RIR", splitSquatSets.all { it.rir == null })
+            assertTrue("Swapped exercise must reset completion", splitSquatSets.all { !it.isCompleted })
+            assertTrue(splitSquatSets.all { it.reps == exById["dumbbell_split_squat"]!!.defaultRepMin && it.durationSeconds == null })
+
+            // 2. Swap rep-based exercise to timed core (Front Plank) -> reps nulled, durationSeconds = 30
+            repo.replaceSessionExercise(updatedSe, exById["front_plank"]!!, "Bodyweight / Mat")
+            val plankSets = dao.getSetsForSessionExercise(legPressSe.id)
+            assertTrue(plankSets.all { it.reps == null && it.weightKg == null && it.durationSeconds == 30 })
+
+            // 3. Swap timed core to minute-based cardio (Walk/Jog) -> 1 set, durationSeconds = 720
+            val plankSe = dao.getSessionExercisesOnce(s1.id).first { it.id == legPressSe.id }
+            repo.replaceSessionExercise(plankSe, exById["walk_jog"]!!, "Treadmill / Track")
+            val cardioSets = dao.getSetsForSessionExercise(legPressSe.id)
+            assertEquals(1, cardioSets.size)
+            assertEquals(720, cardioSets.first().durationSeconds)
+            assertNull(cardioSets.first().reps)
+            assertNull(cardioSets.first().weightKg)
+
+            // 4. Verify copyPreviousWorkoutExercise never copies weight across different machines
+            val completedId = dao.insertSession(
+                WorkoutSessionEntity(
+                    blockId = s1.blockId, sessionNumber = 99, weekNumber = 1, templateCode = "A",
+                    title = "Machine Test", scheduledDateEpochDay = LocalDate.of(2026, 12, 1).toEpochDay(),
+                    status = WorkoutStatus.COMPLETED.name
+                )
+            )
+            val prevSeId = dao.insertSessionExercise(
+                SessionExerciseEntity(
+                    sessionId = completedId, exerciseId = "leg_press", exerciseNameSnapshot = "Leg Press",
+                    equipmentUsed = "45° Plate-Loaded Leg Press", orderIndex = 0, targetSets = 2, isCompleted = true
+                )
+            )
+            dao.insertSet(WorkoutSetEntity(sessionExerciseId = prevSeId, setNumber = 1, weightKg = 110.0, reps = 10, isCompleted = true))
+
+            val targetSeId = dao.insertSessionExercise(
+                SessionExerciseEntity(
+                    sessionId = s2.id, exerciseId = "leg_press", exerciseNameSnapshot = "Leg Press",
+                    equipmentUsed = "Horizontal Pin-Stack Leg Press", orderIndex = 99, targetSets = 1
+                )
+            )
+            dao.insertSet(WorkoutSetEntity(sessionExerciseId = targetSeId, setNumber = 1, weightKg = null, reps = 10))
+            val targetSe = dao.getSessionExercisesOnce(s2.id).first { it.id == targetSeId }
+
+            val copied = repo.copyPreviousWorkoutExercise(targetSe.id, s2.id, "leg_press")
+            assertTrue(copied)
+            val copiedDifferentMachine = dao.getSetsForSessionExercise(targetSeId)
+            assertEquals(10, copiedDifferentMachine.first().reps)
+            assertNull("Must NOT copy load across different machines", copiedDifferentMachine.first().weightKg)
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
+    fun backupImport_rejectsOrphanBlockIdAndOrphanReadinessSessionId_andNeutralizesCsvFormulas() = runTest {
+        val db = createInMemoryDb()
+        try {
+            val dao = db.gymDao()
+            val repo = GymRepository(dao)
+            repo.ensureSeeded()
+
+            val firstSession = dao.getSessionsOnce().first()
+            repo.updateSessionNotes(firstSession.id, "=SUM(A1:A10)")
+            val firstEx = dao.getSessionExercisesOnce(firstSession.id).first()
+            dao.updateSessionExercise(firstEx.copy(notes = "=CMD|' /C calc'!A0"))
+            repo.saveReadiness(
+                ReadinessCheckInEntity(
+                    sessionId = firstSession.id,
+                    dateEpochDay = firstSession.scheduledDateEpochDay,
+                    energyLevel = 7, sleepHours = 7.5, sleepQuality = 7, muscleSoreness = 3, stressLevel = 4
+                )
+            )
+
+            val sessionCountBefore = dao.getSessionsOnce().size
+            val validJson = repo.exportJsonBackup()
+
+            // 1. Corrupt session.blockId -> must fail validation without wiping DB
+            val badBlockJson = JSONObject(validJson).apply {
+                getJSONArray("sessions").getJSONObject(0).put("blockId", 999999L)
+            }.toString()
+            val badBlockRes = repo.importJsonBackup(badBlockJson)
+            assertTrue(badBlockRes.isFailure)
+            assertTrue(badBlockRes.exceptionOrNull()?.message?.contains("blockId") == true)
+            assertEquals(sessionCountBefore, dao.getSessionsOnce().size)
+
+            // 2. Corrupt readiness.sessionId -> must fail validation without wiping DB
+            val badReadinessJson = JSONObject(validJson).apply {
+                getJSONArray("readiness").getJSONObject(0).put("sessionId", 888888L)
+            }.toString()
+            val badReadinessRes = repo.importJsonBackup(badReadinessJson)
+            assertTrue(badReadinessRes.isFailure)
+            assertTrue(badReadinessRes.exceptionOrNull()?.message?.contains("sessionId") == true)
+            assertEquals(sessionCountBefore, dao.getSessionsOnce().size)
+
+            // 3. CSV export must neutralize spreadsheet formula prefixes
+            val csv = repo.exportCsvHistory()
+            assertTrue("Formula cell must be neutralized with leading apostrophe", csv.contains("'=CMD|' /C calc'!A0"))
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
+    fun firebaseSafety_configureAppCheckDoesNotCrashAndErrorMessageHandlesUninitializedFirebase() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        // Must never throw IllegalStateException even when Firebase is uninitialized in test process
+        configureAppCheck(context, null)
+
+        val friendly = GeminiTrainingAnalyst().userFriendlyErrorMessage(
+            IllegalStateException("Default FirebaseApp is not initialized in this process com.aistudio.gymcompanion.k7m2px"),
+            defaultMsg = "Unable to run AI analysis."
+        )
+        assertTrue(friendly.contains("Firebase", ignoreCase = true))
+        assertTrue(friendly.contains("offline", ignoreCase = true))
     }
 }

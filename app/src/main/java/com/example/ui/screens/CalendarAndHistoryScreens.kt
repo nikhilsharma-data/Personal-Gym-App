@@ -37,7 +37,7 @@ fun WorkoutCalendarScreen(
     viewModel: GymViewModel,
     onOpenSession: (Long) -> Unit
 ) {
-    var displayedMonth by remember { mutableStateOf(YearMonth.of(2026, 12)) }
+    var displayedMonth by remember { mutableStateOf(YearMonth.now()) }
     var selectedDate by remember { mutableStateOf(LocalDate.now()) }
     var rescheduleTarget by remember { mutableStateOf<SessionWithDetails?>(null) }
 

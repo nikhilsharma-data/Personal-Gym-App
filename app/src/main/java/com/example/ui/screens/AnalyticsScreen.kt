@@ -41,8 +41,13 @@ fun AnalyticsScreen(
         val matching = state.exercises.filter { it.id in loggedIds }
         if (matching.isNotEmpty()) matching else state.exercises
     }
-    var selectedExerciseId by remember(loggedExercises) {
+    var selectedExerciseId by remember {
         mutableStateOf(loggedExercises.firstOrNull()?.id ?: "leg_press")
+    }
+    LaunchedEffect(loggedExercises) {
+        if (loggedExercises.isNotEmpty() && loggedExercises.none { it.id == selectedExerciseId }) {
+            selectedExerciseId = loggedExercises.first().id
+        }
     }
 
     Column(modifier = Modifier.fillMaxSize()) {
@@ -54,7 +59,7 @@ fun AnalyticsScreen(
 
         when (tabIndex) {
             0 -> ExerciseAnalyticsTab(state, viewModel, loggedExercises, selectedExerciseId) { selectedExerciseId = it }
-            1 -> VolumeAnalyticsTab(state)
+            1 -> VolumeAnalyticsTab(state, onSelectWeek = viewModel::selectVolumeWeek)
             2 -> FitnessAnalyticsTab(state)
         }
     }
@@ -75,11 +80,16 @@ private fun ExerciseAnalyticsTab(
             viewModel.getExerciseAnalytics(currentEx.id, currentEx.name, selectedEquipment)
         } else null
     }
+    val requiresEquipmentSelection = analytics != null && analytics.equipmentGroups.size > 1 && selectedEquipment == null
     val primaryEq = selectedEquipment
         ?: analytics?.equipmentGroups?.firstOrNull()
         ?: currentEx?.equipmentCategory.orEmpty()
-    val progression = remember(selectedId, primaryEq, state.sessionsWithDetails, state.readinessCheckIns) {
-        viewModel.getProgressionRecommendation(selectedId, primaryEq)
+    val progression = remember(selectedId, primaryEq, requiresEquipmentSelection, state.sessionsWithDetails, state.readinessCheckIns) {
+        if (requiresEquipmentSelection) {
+            null
+        } else {
+            viewModel.getProgressionRecommendation(selectedId, primaryEq)
+        }
     }
     val dateFmt = DateTimeFormatter.ofPattern("dd MMM yyyy")
 
@@ -219,16 +229,32 @@ private fun ExerciseAnalyticsTab(
                             .padding(14.dp),
                         verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        if (requiresEquipmentSelection || progression == null) {
                             Text("Double-Progression Engine", style = MaterialTheme.typography.titleMedium)
-                            EvidencePill(progression.evidenceBasis)
+                            Text(
+                                text = "Select one specific machine/equipment chip above to evaluate load progression safely. Loads across different machines (${analytics.equipmentGroups.joinToString(", ")}) are never combined.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        } else {
+                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                                Text("Double-Progression Engine", style = MaterialTheme.typography.titleMedium)
+                                EvidencePill(progression.evidenceBasis)
+                            }
+                            if (primaryEq.isNotBlank()) {
+                                Text(
+                                    text = "Equipment scope: $primaryEq",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Text(progression.signal.displayName, style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+                            Text("Observed: ${progression.observed}", style = MaterialTheme.typography.bodySmall)
+                            Text("Data: ${progression.supportingData}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Text("Next Step: ${progression.recommendation}", style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Medium)
+                            Text("Why: ${progression.reasoning}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Text("Source: ${progression.citation}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.secondary)
                         }
-                        Text(progression.signal.displayName, style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
-                        Text("Observed: ${progression.observed}", style = MaterialTheme.typography.bodySmall)
-                        Text("Data: ${progression.supportingData}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        Text("Next Step: ${progression.recommendation}", style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Medium)
-                        Text("Why: ${progression.reasoning}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        Text("Source: ${progression.citation}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.secondary)
                     }
                 }
             }
@@ -273,7 +299,10 @@ private fun ExerciseAnalyticsTab(
 }
 
 @Composable
-private fun VolumeAnalyticsTab(state: GymAppUiState) {
+private fun VolumeAnalyticsTab(
+    state: GymAppUiState,
+    onSelectWeek: (Int) -> Unit
+) {
     val vol = state.weeklyVolume
     val maxSets = (vol.muscleMetrics.maxOfOrNull { it.fractionalSets } ?: 1.0).coerceAtLeast(1.0)
 
@@ -284,6 +313,18 @@ private fun VolumeAnalyticsTab(state: GymAppUiState) {
     ) {
         item {
             SectionHeader("Weekly Volume & Balance", vol.weekLabel)
+            if (state.availableVolumeWeeks.size > 1) {
+                Spacer(Modifier.height(8.dp))
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    items(state.availableVolumeWeeks, key = { it }) { weekNum ->
+                        FilterChip(
+                            selected = state.selectedVolumeWeek == weekNum,
+                            onClick = { onSelectWeek(weekNum) },
+                            label = { Text("Week $weekNum") }
+                        )
+                    }
+                }
+            }
         }
 
         // Push vs Pull & Lower-Body Pattern Distribution

@@ -79,3 +79,17 @@ enum class ProgressionSignal(val displayName: String) {
     FATIGUE_CAUTION("Fatigue Caution — Review Recovery"),
     REPEATED_REGRESSION("Repeated Regression — Adjust Load/Volume")
 }
+
+enum class CardioActivityType(val displayName: String) {
+    RUNNING("Running"),
+    WALKING("Walking"),
+    CYCLING("Cycling"),
+    OTHER("Other");
+
+    companion object {
+        fun fromNameOrNull(raw: String?): CardioActivityType? {
+            if (raw.isNullOrBlank()) return null
+            return entries.firstOrNull { it.name.equals(raw.trim(), ignoreCase = true) }
+        }
+    }
+}

@@ -13,6 +13,7 @@ import com.example.ai.configureAppCheck
 import org.json.JSONObject
 import com.example.data.GymRepository
 import com.example.data.local.*
+import com.example.data.model.CardioActivityType
 import com.example.data.model.WorkoutStatus
 import com.example.domain.AnalyticsEngine
 import com.example.domain.DataBackupManager
@@ -25,7 +26,10 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import java.io.File
+import java.time.Clock
+import java.time.Instant
 import java.time.LocalDate
+import java.time.ZoneOffset
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [36])
@@ -262,12 +266,12 @@ class GymCompanionDatabaseAndAiTest {
             val originalSessionsCount = dao.getSessionsOnce().size
             val originalSetsCount = dao.getAllSetsOnce().size
 
-            // 1. Export full JSON backup
+            // 1. Export full JSON backup (v3 with cardioActivityType)
             val backupJson = repo.exportJsonBackup()
-            assertTrue(backupJson.contains("\"backupVersion\": 2"))
+            assertTrue(backupJson.contains("\"backupVersion\": 3"))
 
             // 2. Attempt to restore corrupted/truncated JSON — existing DB must remain 100% intact!
-            val badResult = repo.importJsonBackup("{ \"backupVersion\": 2, \"sessions\": [BROKEN")
+            val badResult = repo.importJsonBackup("{ \"backupVersion\": 3, \"sessions\": [BROKEN")
             assertTrue(badResult.isFailure)
             assertEquals("Corrupted backup must NEVER wipe existing sessions", originalSessionsCount, dao.getSessionsOnce().size)
             assertEquals(originalSetsCount, dao.getAllSetsOnce().size)
@@ -277,7 +281,7 @@ class GymCompanionDatabaseAndAiTest {
             assertTrue(unsupportedVersion.isFailure)
             assertEquals(originalSessionsCount, dao.getSessionsOnce().size)
 
-            // 4. Wipe personal data and restore cleanly from valid backup
+            // 4. Wipe personal data and restore cleanly from valid v3 backup
             repo.deleteAllPersonalData(reseedDefaults = false)
             assertEquals(0, dao.getSessionsOnce().size)
 
@@ -287,10 +291,16 @@ class GymCompanionDatabaseAndAiTest {
             assertEquals(originalSetsCount, dao.getAllSetsOnce().size)
             assertEquals(1, dao.getReadinessCheckInsOnce().size)
 
-            // 5. Verify CSV export handles missing weights and commas cleanly
+            // 5. Backwards compatibility: v2 backup without cardioActivityType still imports cleanly
+            val v2Backup = JSONObject(backupJson).apply { put("backupVersion", 2) }.toString()
+            val v2Result = repo.importJsonBackup(v2Backup)
+            assertTrue("v2 backup must stay backwards compatible: ${v2Result.exceptionOrNull()?.message}", v2Result.isSuccess)
+
+            // 6. Verify CSV export handles missing weights and cardio_activity_type header cleanly
             val csv = repo.exportCsvHistory()
             assertTrue(csv.contains("Not recorded"))
             assertTrue(csv.startsWith("date,week,session_title,status,exercise,equipment,"))
+            assertTrue(csv.lineSequence().first().contains(",cardio_activity_type,"))
         } finally {
             db.close()
         }
@@ -739,5 +749,284 @@ class GymCompanionDatabaseAndAiTest {
         )
         assertTrue(friendly.contains("Firebase", ignoreCase = true))
         assertTrue(friendly.contains("offline", ignoreCase = true))
+    }
+
+    // -------------------------------------------------------------------------
+    // Code Review Sprint: Room v2 -> v3 Migration, Atomic Transaction Rollback,
+    // Restriction-Aware Block Creation, and Neutral Seed Data
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun migration2To3_preservesHistoryAndBackfillsCardioActivityTypesConservatively() = runTest {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val dbName = "migration_v2_v3_${System.nanoTime()}.db"
+        val dbFile: File = context.getDatabasePath(dbName)
+        dbFile.parentFile?.mkdirs()
+        if (dbFile.exists()) dbFile.delete()
+
+        // 1. Create a real v2 SQLite database (with updatedAtMillis & v2 indexes, without cardioActivityType)
+        val sqlite = SQLiteDatabase.openOrCreateDatabase(dbFile, null)
+        sqlite.execSQL(
+            "CREATE TABLE IF NOT EXISTS `user_profile` (`id` INTEGER NOT NULL, `age` INTEGER NOT NULL, `heightCm` REAL NOT NULL, `currentWeightKg` REAL NOT NULL, `trainingDaysPerWeek` INTEGER NOT NULL, `sessionDurationMin` INTEGER NOT NULL, `sessionDurationMax` INTEGER NOT NULL, `primaryGoal` TEXT NOT NULL, `secondaryGoals` TEXT NOT NULL, `benchmarkRun1600mSec` INTEGER NOT NULL, `benchmarkRun5kSec` INTEGER NOT NULL, `benchmarkPushUps` INTEGER NOT NULL, `benchmarkPullUps` INTEGER NOT NULL, `benchmarkBodyweightSquats` INTEGER NOT NULL, `benchmarkPlankSec` INTEGER NOT NULL, `trainingBackground` TEXT NOT NULL, `currentInjuries` TEXT NOT NULL, `painTriggers` TEXT NOT NULL, `exercisesToAvoid` TEXT NOT NULL, `medicalRestrictions` TEXT NOT NULL, `professionalAdvice` TEXT NOT NULL, PRIMARY KEY(`id`))"
+        )
+        sqlite.execSQL(
+            "CREATE TABLE IF NOT EXISTS `equipment_inventory` (`id` TEXT NOT NULL, `name` TEXT NOT NULL, `category` TEXT NOT NULL, `isAvailable` INTEGER NOT NULL, `notes` TEXT NOT NULL, PRIMARY KEY(`id`))"
+        )
+        sqlite.execSQL(
+            "CREATE TABLE IF NOT EXISTS `exercises` (`id` TEXT NOT NULL, `name` TEXT NOT NULL, `primaryMusclesCsv` TEXT NOT NULL, `secondaryMusclesCsv` TEXT NOT NULL, `movementPattern` TEXT NOT NULL, `equipmentRequired` TEXT NOT NULL, `equipmentCategory` TEXT NOT NULL, `machineSetup` TEXT NOT NULL, `startingPosition` TEXT NOT NULL, `executionSteps` TEXT NOT NULL, `breathingGuidance` TEXT NOT NULL, `romGuidance` TEXT NOT NULL, `tempoGuidance` TEXT NOT NULL, `formCues` TEXT NOT NULL, `commonMistakes` TEXT NOT NULL, `safetyConsiderations` TEXT NOT NULL, `beginnerModifications` TEXT NOT NULL, `easierAlternatives` TEXT NOT NULL, `advancedAlternatives` TEXT NOT NULL, `similarExerciseIdsCsv` TEXT NOT NULL, `referenceTitle` TEXT NOT NULL, `referenceUrl` TEXT NOT NULL, `isTimeBased` INTEGER NOT NULL, `isPerSide` INTEGER NOT NULL, `defaultRepMin` INTEGER NOT NULL, `defaultRepMax` INTEGER NOT NULL, `defaultRestSeconds` INTEGER NOT NULL, `defaultSets` INTEGER NOT NULL, PRIMARY KEY(`id`))"
+        )
+        sqlite.execSQL(
+            "CREATE TABLE IF NOT EXISTS `training_blocks` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `name` TEXT NOT NULL, `description` TEXT NOT NULL, `startDateEpochDay` INTEGER NOT NULL, `durationWeeks` INTEGER NOT NULL, `sessionsPerWeek` INTEGER NOT NULL, `isActive` INTEGER NOT NULL, `status` TEXT NOT NULL, `rationale` TEXT NOT NULL, `evidenceCitation` TEXT NOT NULL)"
+        )
+        sqlite.execSQL(
+            "CREATE TABLE IF NOT EXISTS `workout_sessions` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `blockId` INTEGER NOT NULL, `sessionNumber` INTEGER NOT NULL, `weekNumber` INTEGER NOT NULL, `templateCode` TEXT NOT NULL, `title` TEXT NOT NULL, `scheduledDateEpochDay` INTEGER NOT NULL, `startedAtMillis` INTEGER, `completedAtMillis` INTEGER, `durationMinutes` INTEGER, `status` TEXT NOT NULL, `notes` TEXT NOT NULL, `reducedVolumeApplied` INTEGER NOT NULL, `updatedAtMillis` INTEGER NOT NULL)"
+        )
+        sqlite.execSQL(
+            "CREATE TABLE IF NOT EXISTS `session_exercises` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `sessionId` INTEGER NOT NULL, `exerciseId` TEXT NOT NULL, `exerciseNameSnapshot` TEXT NOT NULL, `equipmentUsed` TEXT NOT NULL, `orderIndex` INTEGER NOT NULL, `targetSets` INTEGER NOT NULL, `targetRepMin` INTEGER NOT NULL, `targetRepMax` INTEGER NOT NULL, `targetRirMin` INTEGER NOT NULL, `targetRirMax` INTEGER NOT NULL, `defaultRestSeconds` INTEGER NOT NULL, `isCompleted` INTEGER NOT NULL, `isSkipped` INTEGER NOT NULL, `skipReason` TEXT NOT NULL, `replacedFromExerciseName` TEXT, `difficultyRating` INTEGER, `painOrDiscomfort` TEXT NOT NULL, `painSeverity` INTEGER NOT NULL, `notes` TEXT NOT NULL)"
+        )
+        sqlite.execSQL(
+            "CREATE TABLE IF NOT EXISTS `workout_sets` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `sessionExerciseId` INTEGER NOT NULL, `setNumber` INTEGER NOT NULL, `weightKg` REAL, `reps` INTEGER, `durationSeconds` INTEGER, `distanceKm` REAL, `rir` INTEGER, `restSeconds` INTEGER, `isCompleted` INTEGER NOT NULL, `isWarmup` INTEGER NOT NULL, `notes` TEXT NOT NULL)"
+        )
+        sqlite.execSQL(
+            "CREATE TABLE IF NOT EXISTS `readiness_checkins` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `sessionId` INTEGER, `dateEpochDay` INTEGER NOT NULL, `energyLevel` INTEGER NOT NULL, `sleepHours` REAL NOT NULL, `sleepQuality` INTEGER NOT NULL, `muscleSoreness` INTEGER NOT NULL, `stressLevel` INTEGER NOT NULL, `painOrDiscomfort` TEXT NOT NULL, `hasRedFlagSymptoms` INTEGER NOT NULL, `motivationLevel` INTEGER NOT NULL, `notes` TEXT NOT NULL)"
+        )
+        sqlite.execSQL(
+            "CREATE TABLE IF NOT EXISTS `body_measurements` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `dateEpochDay` INTEGER NOT NULL, `weightKg` REAL, `waistCm` REAL, `run1600mSeconds` INTEGER, `run5kSeconds` INTEGER, `maxPushUps` INTEGER, `maxPullUps` INTEGER, `maxSquats` INTEGER, `plankSeconds` INTEGER, `cardioDistanceKm` REAL, `cardioDurationMin` REAL, `notes` TEXT NOT NULL)"
+        )
+        sqlite.execSQL(
+            "CREATE TABLE IF NOT EXISTS `evidence_sources` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `title` TEXT NOT NULL, `authorsOrOrg` TEXT NOT NULL, `year` INTEGER NOT NULL, `studyType` TEXT NOT NULL, `evidenceLevel` TEXT NOT NULL, `url` TEXT NOT NULL, `keyFindings` TEXT NOT NULL, `practicalApplication` TEXT NOT NULL, `limitations` TEXT NOT NULL, `isDefault` INTEGER NOT NULL)"
+        )
+        sqlite.execSQL(
+            "CREATE TABLE IF NOT EXISTS `ai_recommendations` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `createdAtMillis` INTEGER NOT NULL, `category` TEXT NOT NULL, `title` TEXT NOT NULL, `observed` TEXT NOT NULL, `supportingData` TEXT NOT NULL, `recommendation` TEXT NOT NULL, `reasoning` TEXT NOT NULL, `evidenceBasis` TEXT NOT NULL, `citation` TEXT NOT NULL, `status` TEXT NOT NULL, `proposedNotes` TEXT NOT NULL)"
+        )
+        sqlite.execSQL("CREATE INDEX IF NOT EXISTS `index_workout_sessions_blockId_scheduledDateEpochDay` ON `workout_sessions` (`blockId`, `scheduledDateEpochDay`)")
+        sqlite.execSQL("CREATE INDEX IF NOT EXISTS `index_session_exercises_sessionId` ON `session_exercises` (`sessionId`)")
+        sqlite.execSQL("CREATE INDEX IF NOT EXISTS `index_workout_sets_sessionExerciseId` ON `workout_sets` (`sessionExerciseId`)")
+        sqlite.execSQL("CREATE INDEX IF NOT EXISTS `index_readiness_checkins_dateEpochDay` ON `readiness_checkins` (`dateEpochDay`)")
+
+        sqlite.execSQL("INSERT INTO `training_blocks` VALUES (1, 'Block 1', 'Foundation', 20800, 4, 3, 1, 'ACTIVE', 'Reason', 'ACSM')")
+        sqlite.execSQL("INSERT INTO `workout_sessions` VALUES (10, 1, 1, 1, 'A', 'Full Body A', 20800, 1000, 2000, 50, 'COMPLETED', 'v2 session', 0, 2000)")
+        sqlite.execSQL("INSERT INTO `session_exercises` VALUES (100, 10, 'leg_press', 'Leg Press', 'Leg Press Machine', 0, 1, 10, 12, 1, 3, 120, 1, 0, '', NULL, NULL, '', 0, '')")
+        sqlite.execSQL("INSERT INTO `session_exercises` VALUES (101, 10, 'stationary_bike', 'Stationary Bike Conditioning', 'Stationary Bike', 1, 1, 12, 20, 1, 3, 60, 1, 0, '', NULL, NULL, '', 0, '')")
+        sqlite.execSQL("INSERT INTO `session_exercises` VALUES (102, 10, 'walk_jog', 'Walk/Jog', 'Treadmill / Track', 2, 1, 12, 20, 1, 3, 60, 1, 0, '', NULL, NULL, '', 0, '')")
+        sqlite.execSQL("INSERT INTO `workout_sets` VALUES (1000, 100, 1, 70.0, 12, NULL, NULL, 2, 120, 1, 0, 'Strength')")
+        sqlite.execSQL("INSERT INTO `workout_sets` VALUES (1001, 101, 1, NULL, NULL, 1200, 8.0, NULL, NULL, 1, 0, 'Bike')")
+        sqlite.execSQL("INSERT INTO `workout_sets` VALUES (1002, 102, 1, NULL, NULL, 900, 2.0, NULL, NULL, 1, 0, 'Walk/Jog')")
+        sqlite.execSQL("INSERT INTO `body_measurements` VALUES (1, 20800, 70.0, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 3.0, 20.0, 'Cardio entry')")
+        sqlite.execSQL("INSERT INTO `body_measurements` VALUES (2, 20801, 69.8, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 'Weight only')")
+        sqlite.version = 2
+        sqlite.close()
+
+        val migratedDb = Room.databaseBuilder(context, GymDatabase::class.java, dbName)
+            .addMigrations(*GymDatabase.ALL_MIGRATIONS)
+            .allowMainThreadQueries()
+            .build()
+
+        try {
+            val dao = migratedDb.gymDao()
+            val legSet = dao.getSetsForSessionExercise(100).single()
+            assertEquals(70.0, legSet.weightKg!!, 0.001)
+            assertNull("Strength set must keep cardioActivityType=null", legSet.cardioActivityType)
+
+            val bikeSet = dao.getSetsForSessionExercise(101).single()
+            assertEquals(CardioActivityType.CYCLING.name, bikeSet.cardioActivityType)
+            assertEquals(1200, bikeSet.durationSeconds)
+            assertEquals(8.0, bikeSet.distanceKm!!, 0.001)
+
+            val walkJogSet = dao.getSetsForSessionExercise(102).single()
+            assertEquals(
+                "Historical walk_jog must backfill conservatively to OTHER (never fabricated as RUNNING)",
+                CardioActivityType.OTHER.name,
+                walkJogSet.cardioActivityType
+            )
+            assertEquals(900, walkJogSet.durationSeconds)
+
+            val measurements = dao.getMeasurementsOnce().associateBy { it.id }
+            assertEquals(CardioActivityType.OTHER.name, measurements[1L]!!.cardioActivityType)
+            assertNull(measurements[2L]!!.cardioActivityType)
+        } finally {
+            migratedDb.close()
+            dbFile.delete()
+        }
+    }
+
+    @Test
+    fun replaceSessionExercise_rollsBackAtomicallyWhenSetInsertFails() = runTest {
+        val db = createInMemoryDb()
+        try {
+            val dao = db.gymDao()
+            val repo = GymRepository(dao)
+            repo.ensureSeeded()
+            val exById = SeedExercises.all.associateBy { it.id }
+
+            val session = dao.getSessionsOnce().first { s ->
+                dao.getSessionExercisesOnce(s.id).any { it.exerciseId == "leg_press" }
+            }
+            val legPressSe = dao.getSessionExercisesOnce(session.id).first { it.exerciseId == "leg_press" }
+            val originalSets = dao.getSetsForSessionExercise(legPressSe.id)
+            assertTrue(originalSets.size >= 2)
+            originalSets.forEach { repo.updateSet(it.copy(weightKg = 85.0, reps = 10, rir = 2, isCompleted = true)) }
+
+            // Force SQLite to abort mid-transaction on the 2nd replacement set insert
+            db.openHelper.writableDatabase.execSQL(
+                """
+                CREATE TEMP TRIGGER abort_second_replacement_set
+                BEFORE INSERT ON workout_sets
+                WHEN NEW.sessionExerciseId = ${legPressSe.id} AND NEW.setNumber = 2
+                BEGIN
+                    SELECT RAISE(ABORT, 'Simulated mid-swap set insert failure');
+                END;
+                """.trimIndent()
+            )
+
+            val result = runCatching {
+                repo.replaceSessionExercise(legPressSe, exById["bodyweight_squat"]!!, "Floor Mat")
+            }
+            assertTrue("Expected replacement to fail under abort trigger", result.isFailure)
+
+            db.openHelper.writableDatabase.execSQL("DROP TRIGGER IF EXISTS abort_second_replacement_set")
+
+            // Verify FULL rollback: original exercise metadata AND original sets remain 100% intact
+            val afterSe = dao.getSessionExercisesOnce(session.id).first { it.id == legPressSe.id }
+            assertEquals("leg_press", afterSe.exerciseId)
+            assertEquals("Leg Press", afterSe.exerciseNameSnapshot)
+            val afterSets = dao.getSetsForSessionExercise(legPressSe.id)
+            assertEquals(originalSets.size, afterSets.size)
+            assertTrue("Original weighted sets must be completely preserved on rollback", afterSets.all { it.weightKg == 85.0 && it.isCompleted })
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
+    fun createApprovedNextBlock_rollsBackAtomicallyWhenLaterInsertFails() = runTest {
+        val db = createInMemoryDb()
+        try {
+            val dao = db.gymDao()
+            val repo = GymRepository(dao)
+            repo.ensureSeeded()
+
+            val blocksBefore = dao.getTrainingBlocksOnce()
+            val sessionsBefore = dao.getSessionsOnce().size
+            val exercisesBefore = dao.getAllSessionExercisesOnce().size
+            val setsBefore = dao.getAllSetsOnce().size
+            val originalActiveBlockId = blocksBefore.single { it.isActive }.id
+
+            // Force SQLite to abort mid-block creation when Week 3 is inserted
+            db.openHelper.writableDatabase.execSQL(
+                """
+                CREATE TEMP TRIGGER abort_block_week3_session
+                BEFORE INSERT ON workout_sessions
+                WHEN NEW.weekNumber = 3
+                BEGIN
+                    SELECT RAISE(ABORT, 'Simulated mid-block session insert failure');
+                END;
+                """.trimIndent()
+            )
+
+            val proposal = ProposedNextBlock(
+                blockName = "Block 2 — Atomic Rollback Test",
+                description = "Four-week structured progression block used to verify atomic rollback.",
+                rationale = "Verify archiving previous block and creating 12 sessions rolls back completely on failure.",
+                evidenceBasis = "Practical Heuristic",
+                citation = "",
+                recommendedSetsPrimary = 3,
+                recommendedSetsAccessory = 2,
+                cardioStartMinutes = 15,
+                coachingNotes = "Atomic test"
+            )
+
+            val result = runCatching {
+                repo.createApprovedNextBlock(proposal, LocalDate.of(2027, 2, 1))
+            }
+            assertTrue("Expected block creation to fail under abort trigger", result.isFailure)
+
+            db.openHelper.writableDatabase.execSQL("DROP TRIGGER IF EXISTS abort_block_week3_session")
+
+            // Verify FULL rollback: original active block is STILL active and ZERO partial rows were committed
+            val blocksAfter = dao.getTrainingBlocksOnce()
+            assertEquals(blocksBefore.size, blocksAfter.size)
+            val restoredActive = blocksAfter.single { it.id == originalActiveBlockId }
+            assertTrue("Previous active block must remain ACTIVE after rollback", restoredActive.isActive)
+            assertEquals("ACTIVE", restoredActive.status)
+            assertEquals(sessionsBefore, dao.getSessionsOnce().size)
+            assertEquals(exercisesBefore, dao.getAllSessionExercisesOnce().size)
+            assertEquals(setsBefore, dao.getAllSetsOnce().size)
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
+    fun createApprovedNextBlock_respectsUnavailableEquipmentAndUserExerciseRestrictions() = runTest {
+        val db = createInMemoryDb()
+        try {
+            val dao = db.gymDao()
+            val repo = GymRepository(dao)
+            repo.ensureSeeded()
+
+            // Mark Leg Press machine unavailable AND restrict Dumbbell RDL + Push-Ups via profile
+            val legPressEq = dao.getEquipmentOnce().first { it.id == "eq_leg_press" }
+            repo.toggleEquipment(legPressEq)
+            repo.saveProfile(UserProfileEntity(exercisesToAvoid = "dumbbell rdl, push-up"))
+
+            val proposal = ProposedNextBlock(
+                blockName = "Block 2 — Restriction Safe",
+                description = "Four-week block honoring unavailable equipment and user restrictions.",
+                rationale = "Ensure every scheduled exercise uses available equipment and avoids restricted movements.",
+                evidenceBasis = "Practical Heuristic",
+                citation = "",
+                recommendedSetsPrimary = 3,
+                recommendedSetsAccessory = 2,
+                cardioStartMinutes = 15,
+                coachingNotes = "Respect restrictions"
+            )
+
+            repo.createApprovedNextBlock(proposal, LocalDate.of(2027, 3, 1))
+
+            val activeBlock = dao.getTrainingBlocksOnce().single { it.isActive }
+            assertEquals("Block 2 — Restriction Safe", activeBlock.name)
+            val newSessions = dao.getSessionsOnce().filter { it.blockId == activeBlock.id }
+            assertEquals(12, newSessions.size)
+
+            val newSessionIds = newSessions.map { it.id }.toSet()
+            val newExercises = dao.getAllSessionExercisesOnce().filter { it.sessionId in newSessionIds }
+
+            assertTrue("Unavailable leg_press must be substituted", newExercises.none { it.exerciseId == "leg_press" })
+            assertTrue("Restricted dumbbell_rdl must be substituted", newExercises.none { it.exerciseId == "dumbbell_rdl" })
+            assertTrue("Restricted push_ups must never be scheduled", newExercises.none { it.exerciseId == "push_ups" })
+            assertTrue("Same-pattern barbell_rdl should substitute for restricted dumbbell_rdl", newExercises.any { it.exerciseId == "barbell_rdl" })
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
+    fun seedData_usesNeutralSampleDefaultsWithoutHardcodedPersonalDatesOrHistory() = runTest {
+        val db = createInMemoryDb()
+        try {
+            val dao = db.gymDao()
+            val fixedClock = Clock.fixed(Instant.parse("2027-04-14T12:00:00Z"), ZoneOffset.UTC) // Wednesday
+            SeedData.seedIfEmpty(dao, clock = fixedClock)
+
+            val profile = dao.getProfileOnce()!!
+            assertEquals(30, profile.age)
+            assertEquals(170.0, profile.heightCm, 0.001)
+            assertEquals(70.0, profile.currentWeightKg, 0.001)
+
+            val sessions = dao.getSessionsOnce()
+            assertEquals(12, sessions.size)
+            assertTrue("Neutral seed must not fabricate personal completed workouts", sessions.all { it.status == WorkoutStatus.PLANNED.name })
+            // Anchored dynamically to Monday of the current week (2027-04-12)
+            assertEquals(LocalDate.of(2027, 4, 12).toEpochDay(), sessions.first().scheduledDateEpochDay)
+
+            val measurements = dao.getMeasurementsOnce()
+            assertEquals(1, measurements.size)
+            assertEquals(70.0, measurements.single().weightKg!!, 0.001)
+            assertEquals(LocalDate.of(2027, 4, 14).toEpochDay(), measurements.single().dateEpochDay)
+            assertFalse(measurements.single().notes.contains("60 kg"))
+        } finally {
+            db.close()
+        }
     }
 }

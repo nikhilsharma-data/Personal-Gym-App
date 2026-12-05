@@ -473,6 +473,7 @@ private fun VolumeAnalyticsTab(
 @Composable
 private fun FitnessAnalyticsTab(state: GymAppUiState) {
     val f = state.fitnessAnalytics
+    val p = state.profile
 
     LazyColumn(
         modifier = Modifier.fillMaxSize().padding(horizontal = 16.dp),
@@ -494,7 +495,7 @@ private fun FitnessAnalyticsTab(state: GymAppUiState) {
                 MetricStatCard(
                     label = "Avg Run Pace",
                     value = f.averageRunPaceMinPerKm?.let { String.format("%.2f /km", it) } ?: "N/A",
-                    detail = if (f.averageRunPaceMinPerKm == null) "Log distance & time" else "Logged pace",
+                    detail = if (f.averageRunPaceMinPerKm == null) "Tag cardio as Running" else "Running logs only",
                     accentColor = MaterialTheme.colorScheme.secondary,
                     modifier = Modifier.weight(1f)
                 )
@@ -503,8 +504,11 @@ private fun FitnessAnalyticsTab(state: GymAppUiState) {
 
         item { SimpleTrendChart("Body Weight Trend", "kg", f.weightPoints, MaterialTheme.colorScheme.primary) }
         item { SimpleTrendChart("Waist Circumference Trend", "cm", f.waistPoints, MaterialTheme.colorScheme.secondary) }
-        item { SimpleTrendChart("Push-Up Progression (Goal: 25+)", "reps", f.pushUpPoints, MaterialTheme.colorScheme.tertiary) }
-        item { SimpleTrendChart("Pull-Up Progression (Goal: 6+)", "reps", f.pullUpPoints, MaterialTheme.colorScheme.primary) }
-        item { SimpleTrendChart("Plank Hold Progression (Goal: 60s)", "sec", f.plankPoints, MaterialTheme.colorScheme.secondary) }
+        item { SimpleTrendChart("Push-Up Progression (Goal: ${p.benchmarkPushUps}+)", "reps", f.pushUpPoints, MaterialTheme.colorScheme.tertiary) }
+        item { SimpleTrendChart("Pull-Up Progression (Goal: ${p.benchmarkPullUps}+)", "reps", f.pullUpPoints, MaterialTheme.colorScheme.primary) }
+        item { SimpleTrendChart("Bodyweight Squat Progression (Goal: ${p.benchmarkBodyweightSquats}+)", "reps", f.squatPoints, MaterialTheme.colorScheme.tertiary) }
+        item { SimpleTrendChart("Plank Hold Progression (Goal: ${p.benchmarkPlankSec}s)", "sec", f.plankPoints, MaterialTheme.colorScheme.secondary) }
+        item { SimpleTrendChart("1.6 km Run Time Trend (Goal: < ${AnalyticsEngine.formatDuration(p.benchmarkRun1600mSec)})", "min", f.run1600mPoints, MaterialTheme.colorScheme.primary) }
+        item { SimpleTrendChart("5 km Run Time Trend (Goal: < ${AnalyticsEngine.formatDuration(p.benchmarkRun5kSec)})", "min", f.run5kPoints, MaterialTheme.colorScheme.secondary) }
     }
 }

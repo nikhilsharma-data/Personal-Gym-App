@@ -99,22 +99,27 @@ class GymRepository(private val dao: GymDao) {
         val session = dao.getSessionById(sessionId) ?: return
         if (session.reducedVolumeApplied) return
         val exercises = dao.getSessionExercisesOnce(sessionId)
+        val updatedExercises = mutableListOf<SessionExerciseEntity>()
+        val setIdsToDelete = mutableListOf<Long>()
         for (ex in exercises) {
             val sets = dao.getSetsForSessionExercise(ex.id).sortedBy { it.setNumber }
             if (sets.size > 1) {
                 val lastUncompleted = sets.lastOrNull { !it.isCompleted }
                 if (lastUncompleted != null) {
-                    dao.deleteSet(lastUncompleted.id)
-                    dao.updateSessionExercise(ex.copy(targetSets = (ex.targetSets - 1).coerceAtLeast(1)))
+                    setIdsToDelete.add(lastUncompleted.id)
+                    updatedExercises.add(ex.copy(targetSets = (ex.targetSets - 1).coerceAtLeast(1)))
                 }
             }
         }
-        dao.updateSession(
-            session.copy(
-                reducedVolumeApplied = true,
-                notes = (session.notes + "\n[Reduced-volume readiness option applied]").trim(),
-                updatedAtMillis = System.currentTimeMillis()
-            )
+        val updatedSession = session.copy(
+            reducedVolumeApplied = true,
+            notes = (session.notes + "\n[Reduced-volume readiness option applied]").trim(),
+            updatedAtMillis = System.currentTimeMillis()
+        )
+        dao.applyReducedVolumeAtomically(
+            updatedSession = updatedSession,
+            updatedExercises = updatedExercises,
+            setIdsToDelete = setIdsToDelete
         )
     }
 
@@ -129,6 +134,7 @@ class GymRepository(private val dao: GymDao) {
                 reps = last?.reps,
                 durationSeconds = last?.durationSeconds,
                 distanceKm = last?.distanceKm,
+                cardioActivityType = last?.cardioActivityType,
                 rir = last?.rir,
                 restSeconds = last?.restSeconds,
                 isCompleted = false
@@ -172,19 +178,21 @@ class GymRepository(private val dao: GymDao) {
         val prevSets = dao.getSetsForSessionExercise(prevMatch.id).filter { !it.isWarmup }
         if (prevSets.isEmpty()) return false
 
-        dao.deleteSetsForSessionExercise(sessionExerciseId)
-        prevSets.forEachIndexed { index, set ->
-            dao.insertSet(
-                set.copy(
-                    id = 0,
-                    sessionExerciseId = sessionExerciseId,
-                    setNumber = index + 1,
-                    weightKg = if (sameEquipment) set.weightKg else null,
-                    isCompleted = false
-                )
+        val copiedSets = prevSets.mapIndexed { index, set ->
+            set.copy(
+                id = 0,
+                sessionExerciseId = sessionExerciseId,
+                setNumber = index + 1,
+                weightKg = if (sameEquipment) set.weightKg else null,
+                isCompleted = false
             )
         }
-        dao.touchSessionUpdatedAt(currentSessionId, System.currentTimeMillis())
+        dao.copyPreviousWorkoutExerciseAtomically(
+            sessionExerciseId = sessionExerciseId,
+            currentSessionId = currentSessionId,
+            newSets = copiedSets,
+            updatedAtMillis = System.currentTimeMillis()
+        )
         return true
     }
 
@@ -228,74 +236,81 @@ class GymRepository(private val dao: GymDao) {
             existingSets.size.takeIf { it > 0 } ?: current.targetSets.coerceAtLeast(1)
         }
 
-        dao.updateSessionExercise(
-            current.copy(
-                exerciseId = replacement.id,
-                exerciseNameSnapshot = replacement.name,
-                equipmentUsed = equipmentName,
-                replacedFromExerciseName = current.replacedFromExerciseName ?: current.exerciseNameSnapshot,
-                targetSets = newTargetSets,
-                targetRepMin = replacement.defaultRepMin,
-                targetRepMax = replacement.defaultRepMax,
-                defaultRestSeconds = replacement.defaultRestSeconds,
-                isCompleted = false,
-                isSkipped = false,
-                skipReason = "",
-                painOrDiscomfort = "",
-                painSeverity = 0
-            )
+        val updatedExercise = current.copy(
+            exerciseId = replacement.id,
+            exerciseNameSnapshot = replacement.name,
+            equipmentUsed = equipmentName,
+            replacedFromExerciseName = current.replacedFromExerciseName ?: current.exerciseNameSnapshot,
+            targetSets = newTargetSets,
+            targetRepMin = replacement.defaultRepMin,
+            targetRepMax = replacement.defaultRepMax,
+            defaultRestSeconds = replacement.defaultRestSeconds,
+            isCompleted = false,
+            isSkipped = false,
+            skipReason = "",
+            painOrDiscomfort = "",
+            painSeverity = 0
         )
 
-        // Reset sets to prevent incompatible weights, reps, duration, or distance from carrying over across exercises/machines
-        dao.deleteSetsForSessionExercise(current.id)
+        // Reset sets atomically to prevent incompatible weights, reps, duration, or distance from carrying over
         val defaultDurationSec = com.example.domain.ExerciseDurationUnits.defaultDurationSeconds(replacement)
-        for (i in 1..newTargetSets) {
-            dao.insertSet(
-                WorkoutSetEntity(
-                    sessionExerciseId = current.id,
-                    setNumber = i,
-                    weightKg = null,
-                    reps = if (replacement.isTimeBased) null else replacement.defaultRepMin,
-                    durationSeconds = defaultDurationSec,
-                    distanceKm = null,
-                    rir = null,
-                    restSeconds = null,
-                    isCompleted = false,
-                    isWarmup = false
-                )
+        val defaultActivityType = SeedData.defaultCardioActivityType(replacement.id, isCardioMinutes)
+        val newSets = (1..newTargetSets).map { setNumber ->
+            WorkoutSetEntity(
+                sessionExerciseId = current.id,
+                setNumber = setNumber,
+                weightKg = null,
+                reps = if (replacement.isTimeBased) null else replacement.defaultRepMin,
+                durationSeconds = defaultDurationSec,
+                distanceKm = null,
+                cardioActivityType = defaultActivityType,
+                rir = null,
+                restSeconds = null,
+                isCompleted = false,
+                isWarmup = false
             )
         }
-        dao.touchSessionUpdatedAt(current.sessionId, System.currentTimeMillis())
+
+        dao.replaceSessionExerciseAtomically(
+            updatedExercise = updatedExercise,
+            newSets = newSets,
+            updatedAtMillis = System.currentTimeMillis()
+        )
     }
 
     suspend fun addExerciseToSession(sessionId: Long, exercise: ExerciseEntity, equipmentName: String) {
         val current = dao.getSessionExercisesOnce(sessionId)
-        val seId = dao.insertSessionExercise(
-            SessionExerciseEntity(
-                sessionId = sessionId,
-                exerciseId = exercise.id,
-                exerciseNameSnapshot = exercise.name,
-                equipmentUsed = equipmentName,
-                orderIndex = current.size,
-                targetSets = exercise.defaultSets,
-                targetRepMin = exercise.defaultRepMin,
-                targetRepMax = exercise.defaultRepMax,
-                defaultRestSeconds = exercise.defaultRestSeconds
-            )
-        )
+        val isCardioMinutes = com.example.domain.ExerciseDurationUnits.usesMinutesForDuration(exercise)
+        val setCount = if (isCardioMinutes) 1 else exercise.defaultSets.coerceAtLeast(1)
         val defaultDurationSec = com.example.domain.ExerciseDurationUnits.defaultDurationSeconds(exercise)
-        for (i in 1..exercise.defaultSets) {
-            dao.insertSet(
-                WorkoutSetEntity(
-                    sessionExerciseId = seId,
-                    setNumber = i,
-                    weightKg = null,
-                    reps = if (exercise.isTimeBased) null else exercise.defaultRepMin,
-                    durationSeconds = defaultDurationSec
-                )
+        val defaultActivityType = SeedData.defaultCardioActivityType(exercise.id, isCardioMinutes)
+
+        val newExercise = SessionExerciseEntity(
+            sessionId = sessionId,
+            exerciseId = exercise.id,
+            exerciseNameSnapshot = exercise.name,
+            equipmentUsed = equipmentName,
+            orderIndex = current.size,
+            targetSets = setCount,
+            targetRepMin = exercise.defaultRepMin,
+            targetRepMax = exercise.defaultRepMax,
+            defaultRestSeconds = exercise.defaultRestSeconds
+        )
+        val newSets = (1..setCount).map { setNumber ->
+            WorkoutSetEntity(
+                sessionExerciseId = 0L,
+                setNumber = setNumber,
+                weightKg = null,
+                reps = if (exercise.isTimeBased) null else exercise.defaultRepMin,
+                durationSeconds = defaultDurationSec,
+                cardioActivityType = defaultActivityType
             )
         }
-        dao.touchSessionUpdatedAt(sessionId, System.currentTimeMillis())
+        dao.addExerciseToSessionAtomically(
+            exercise = newExercise,
+            sets = newSets,
+            updatedAtMillis = System.currentTimeMillis()
+        )
     }
 
     suspend fun saveReadiness(checkIn: ReadinessCheckInEntity) = dao.insertReadiness(checkIn)
@@ -328,32 +343,31 @@ class GymRepository(private val dao: GymDao) {
     }
 
     /**
-     * Creates a new 4-week (12-session) training block after explicit user approval,
-     * preserving all historical blocks and completed sessions.
+     * Atomically creates a new 4-week (12-session) training block after explicit user approval,
+     * preserving all historical blocks and completed sessions. If any insert fails, the entire
+     * transaction rolls back so previous active blocks remain untouched and no partial sessions exist.
      */
     suspend fun createApprovedNextBlock(proposal: ProposedNextBlock, startDate: LocalDate) {
         val safeProposal = com.example.ai.GeminiTrainingAnalyst.validateBlockProposal(proposal).getOrThrow()
 
-        // Mark current active blocks completed/archived without deleting history
-        dao.getTrainingBlocksOnce().filter { it.isActive }.forEach { b ->
-            dao.updateTrainingBlock(b.copy(isActive = false, status = "COMPLETED"))
-        }
+        val blocksToArchive = dao.getTrainingBlocksOnce()
+            .filter { it.isActive }
+            .map { it.copy(isActive = false, status = "COMPLETED") }
 
-        val blockId = dao.insertTrainingBlock(
-            TrainingBlockEntity(
-                name = safeProposal.blockName,
-                description = safeProposal.description,
-                startDateEpochDay = startDate.toEpochDay(),
-                durationWeeks = 4,
-                sessionsPerWeek = 3,
-                isActive = true,
-                status = "ACTIVE",
-                rationale = safeProposal.rationale,
-                evidenceCitation = "${safeProposal.evidenceBasis}: ${safeProposal.citation}"
-            )
+        val newBlock = TrainingBlockEntity(
+            name = safeProposal.blockName,
+            description = safeProposal.description,
+            startDateEpochDay = startDate.toEpochDay(),
+            durationWeeks = 4,
+            sessionsPerWeek = 3,
+            isActive = true,
+            status = "ACTIVE",
+            rationale = safeProposal.rationale,
+            evidenceCitation = "${safeProposal.evidenceBasis}: ${safeProposal.citation}"
         )
 
         val exerciseMap = dao.getExercisesOnce().associateBy { it.id }
+        val allExercises = exerciseMap.values.toList()
         val equipment = dao.getEquipmentOnce()
         val hasConfiguredInventory = equipment.isNotEmpty()
         val availableIds = equipment.filter { it.isAvailable }.map { it.id }.toSet()
@@ -362,36 +376,47 @@ class GymRepository(private val dao: GymDao) {
         val templates = listOf("A", "B", "C")
         val existingMaxNum = dao.getSessionsOnce().maxOfOrNull { it.sessionNumber } ?: 0
         var sessionCounter = existingMaxNum + 1
+        val now = System.currentTimeMillis()
+        val sessionSpecs = mutableListOf<PlannedSessionSpec>()
 
         for (week in 1..4) {
             val dayOffsets = listOf(0L, 2L, 4L) // Recovery days between sessions
             for (dayIdx in 0..2) {
                 val date = startDate.plusWeeks((week - 1).toLong()).plusDays(dayOffsets[dayIdx])
                 val code = templates[dayIdx]
-                val sessionId = dao.insertSession(
-                    WorkoutSessionEntity(
-                        blockId = blockId,
-                        sessionNumber = sessionCounter++,
-                        weekNumber = week,
-                        templateCode = code,
-                        title = "Full Body $code",
-                        scheduledDateEpochDay = date.toEpochDay(),
-                        status = WorkoutStatus.PLANNED.name,
-                        notes = safeProposal.coachingNotes,
-                        updatedAtMillis = System.currentTimeMillis()
-                    )
+                val sessionEntity = WorkoutSessionEntity(
+                    blockId = 0L,
+                    sessionNumber = sessionCounter++,
+                    weekNumber = week,
+                    templateCode = code,
+                    title = "Full Body $code",
+                    scheduledDateEpochDay = date.toEpochDay(),
+                    status = WorkoutStatus.PLANNED.name,
+                    notes = safeProposal.coachingNotes,
+                    updatedAtMillis = now
                 )
 
                 val exIds = SeedData.templateExerciseIds(code)
+                val plannedExercises = mutableListOf<PlannedExerciseSpec>()
                 exIds.forEachIndexed { idx, exId ->
                     val baseEx = exerciseMap[exId] ?: return@forEachIndexed
-                    // Automatically respect unavailable equipment by selecting movement-pattern equivalent
-                    val resolvedEx = if (!hasConfiguredInventory || baseEx.equipmentRequired in availableIds) {
+                    val baseAvailable = !hasConfiguredInventory || baseEx.equipmentRequired in availableIds
+                    val baseRestricted = com.example.domain.ExerciseSubstitutionEngine.isExerciseRestricted(baseEx, profile)
+
+                    // Automatically respect both unavailable equipment and user exercise restrictions
+                    val resolvedEx = if (baseAvailable && !baseRestricted) {
                         baseEx
                     } else {
                         com.example.domain.ExerciseSubstitutionEngine
-                            .suggestAlternatives(baseEx, exerciseMap.values.toList(), equipment, profile)
-                            .firstOrNull { it.equipmentAvailable }?.exercise ?: baseEx
+                            .suggestAlternatives(
+                                currentExercise = baseEx,
+                                allExercises = allExercises,
+                                equipmentInventory = equipment,
+                                profile = profile,
+                                allowUnavailableFallback = false
+                            )
+                            .firstOrNull()?.exercise
+                            ?: if (baseRestricted) return@forEachIndexed else baseEx
                     }
 
                     val isCardioMinutes = com.example.domain.ExerciseDurationUnits.usesMinutesForDuration(resolvedEx)
@@ -406,37 +431,43 @@ class GymRepository(private val dao: GymDao) {
                     } else null
                     val eqName = equipment.find { it.id == resolvedEx.equipmentRequired }?.name
                         ?: resolvedEx.equipmentCategory
+                    val defaultActivityType = SeedData.defaultCardioActivityType(resolvedEx.id, isCardioMinutes)
 
-                    val seId = dao.insertSessionExercise(
-                        SessionExerciseEntity(
-                            sessionId = sessionId,
-                            exerciseId = resolvedEx.id,
-                            exerciseNameSnapshot = resolvedEx.name,
-                            equipmentUsed = eqName,
-                            orderIndex = idx,
-                            targetSets = setsCount,
-                            targetRepMin = resolvedEx.defaultRepMin,
-                            targetRepMax = resolvedEx.defaultRepMax,
-                            targetRirMin = 1,
-                            targetRirMax = 3,
-                            defaultRestSeconds = resolvedEx.defaultRestSeconds,
-                            replacedFromExerciseName = if (resolvedEx.id != baseEx.id) baseEx.name else null
-                        )
+                    val seEntity = SessionExerciseEntity(
+                        sessionId = 0L,
+                        exerciseId = resolvedEx.id,
+                        exerciseNameSnapshot = resolvedEx.name,
+                        equipmentUsed = eqName,
+                        orderIndex = plannedExercises.size,
+                        targetSets = setsCount,
+                        targetRepMin = resolvedEx.defaultRepMin,
+                        targetRepMax = resolvedEx.defaultRepMax,
+                        targetRirMin = 1,
+                        targetRirMax = 3,
+                        defaultRestSeconds = resolvedEx.defaultRestSeconds,
+                        replacedFromExerciseName = if (resolvedEx.id != baseEx.id) baseEx.name else null
                     )
-                    for (s in 1..setsCount) {
-                        dao.insertSet(
-                            WorkoutSetEntity(
-                                sessionExerciseId = seId,
-                                setNumber = s,
-                                weightKg = null,
-                                reps = if (resolvedEx.isTimeBased) null else resolvedEx.defaultRepMin,
-                                durationSeconds = cardioSec ?: com.example.domain.ExerciseDurationUnits.defaultDurationSeconds(resolvedEx)
-                            )
+                    val sets = (1..setsCount).map { s ->
+                        WorkoutSetEntity(
+                            sessionExerciseId = 0L,
+                            setNumber = s,
+                            weightKg = null,
+                            reps = if (resolvedEx.isTimeBased) null else resolvedEx.defaultRepMin,
+                            durationSeconds = cardioSec ?: com.example.domain.ExerciseDurationUnits.defaultDurationSeconds(resolvedEx),
+                            cardioActivityType = defaultActivityType
                         )
                     }
+                    plannedExercises.add(PlannedExerciseSpec(exercise = seEntity, sets = sets))
                 }
+                sessionSpecs.add(PlannedSessionSpec(session = sessionEntity, exercises = plannedExercises))
             }
         }
+
+        dao.createTrainingBlockAtomically(
+            blocksToArchive = blocksToArchive,
+            newBlock = newBlock,
+            sessionSpecs = sessionSpecs
+        )
     }
 
     suspend fun createQuickCustomSession(templateCode: String, date: LocalDate): Long {
@@ -444,6 +475,7 @@ class GymRepository(private val dao: GymDao) {
         val nextNum = (dao.getSessionsOnce().maxOfOrNull { it.sessionNumber } ?: 0) + 1
         val exerciseMap = dao.getExercisesOnce().associateBy { it.id }
         val equipment = dao.getEquipmentOnce()
+        val profile = dao.getProfileOnce()
         return SeedData.seedPlannedSession(
             dao = dao,
             blockId = activeBlockId,
@@ -452,7 +484,8 @@ class GymRepository(private val dao: GymDao) {
             templateCode = templateCode,
             date = date,
             exercises = exerciseMap,
-            equipmentOverride = equipment
+            equipmentOverride = equipment,
+            profile = profile
         )
     }
 

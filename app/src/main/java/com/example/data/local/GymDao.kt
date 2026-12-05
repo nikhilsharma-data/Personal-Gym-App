@@ -263,4 +263,92 @@ interface GymDao {
         evidenceSources.forEach { insertEvidenceSource(it) }
         recommendations.forEach { insertRecommendation(it) }
     }
+
+    @Transaction
+    suspend fun replaceSessionExerciseAtomically(
+        updatedExercise: SessionExerciseEntity,
+        newSets: List<WorkoutSetEntity>,
+        updatedAtMillis: Long
+    ) {
+        require(updatedExercise.id > 0L) { "Cannot replace unsaved session exercise (id=${updatedExercise.id})." }
+        require(newSets.isNotEmpty()) { "Replacement exercise must contain at least one set." }
+        require(newSets.all { it.sessionExerciseId == updatedExercise.id }) {
+            "All replacement sets must reference sessionExerciseId=${updatedExercise.id}."
+        }
+        updateSessionExercise(updatedExercise)
+        deleteSetsForSessionExercise(updatedExercise.id)
+        newSets.forEach { insertSet(it) }
+        touchSessionUpdatedAt(updatedExercise.sessionId, updatedAtMillis)
+    }
+
+    @Transaction
+    suspend fun createTrainingBlockAtomically(
+        blocksToArchive: List<TrainingBlockEntity>,
+        newBlock: TrainingBlockEntity,
+        sessionSpecs: List<PlannedSessionSpec>
+    ): Long {
+        require(sessionSpecs.isNotEmpty()) { "Training block must contain at least one planned session." }
+        blocksToArchive.forEach { updateTrainingBlock(it) }
+        val blockId = insertTrainingBlock(newBlock)
+        for (sessionSpec in sessionSpecs) {
+            val sessionId = insertSession(sessionSpec.session.copy(blockId = blockId))
+            for (exerciseSpec in sessionSpec.exercises) {
+                require(exerciseSpec.sets.isNotEmpty()) {
+                    "Planned exercise '${exerciseSpec.exercise.exerciseId}' must have at least one set."
+                }
+                val seId = insertSessionExercise(exerciseSpec.exercise.copy(sessionId = sessionId))
+                for (set in exerciseSpec.sets) {
+                    insertSet(set.copy(sessionExerciseId = seId))
+                }
+            }
+        }
+        return blockId
+    }
+
+    @Transaction
+    suspend fun addExerciseToSessionAtomically(
+        exercise: SessionExerciseEntity,
+        sets: List<WorkoutSetEntity>,
+        updatedAtMillis: Long
+    ): Long {
+        require(sets.isNotEmpty()) { "Exercise must contain at least one set." }
+        val seId = insertSessionExercise(exercise)
+        sets.forEach { insertSet(it.copy(sessionExerciseId = seId)) }
+        touchSessionUpdatedAt(exercise.sessionId, updatedAtMillis)
+        return seId
+    }
+
+    @Transaction
+    suspend fun copyPreviousWorkoutExerciseAtomically(
+        sessionExerciseId: Long,
+        currentSessionId: Long,
+        newSets: List<WorkoutSetEntity>,
+        updatedAtMillis: Long
+    ) {
+        require(newSets.isNotEmpty()) { "Copied sets cannot be empty." }
+        deleteSetsForSessionExercise(sessionExerciseId)
+        newSets.forEach { insertSet(it.copy(sessionExerciseId = sessionExerciseId)) }
+        touchSessionUpdatedAt(currentSessionId, updatedAtMillis)
+    }
+
+    @Transaction
+    suspend fun applyReducedVolumeAtomically(
+        updatedSession: WorkoutSessionEntity,
+        updatedExercises: List<SessionExerciseEntity>,
+        setIdsToDelete: List<Long>
+    ) {
+        setIdsToDelete.forEach { deleteSet(it) }
+        updatedExercises.forEach { updateSessionExercise(it) }
+        updateSession(updatedSession)
+    }
 }
+
+data class PlannedExerciseSpec(
+    val exercise: SessionExerciseEntity,
+    val sets: List<WorkoutSetEntity>
+)
+
+data class PlannedSessionSpec(
+    val session: WorkoutSessionEntity,
+    val exercises: List<PlannedExerciseSpec>
+)

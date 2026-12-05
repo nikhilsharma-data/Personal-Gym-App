@@ -5,6 +5,7 @@ import com.example.data.local.ExerciseEntity
 import com.example.data.local.SessionExerciseEntity
 import com.example.data.local.WorkoutSessionEntity
 import com.example.data.local.WorkoutSetEntity
+import com.example.data.model.CardioActivityType
 import com.example.data.model.MovementPattern
 import com.example.data.model.MuscleGroup
 import com.example.data.model.WorkoutStatus
@@ -109,6 +110,8 @@ data class FitnessAnalytics(
     val pullUpPoints: List<TrendPoint>,
     val squatPoints: List<TrendPoint>,
     val plankPoints: List<TrendPoint>,
+    val run1600mPoints: List<TrendPoint> = emptyList(),
+    val run5kPoints: List<TrendPoint> = emptyList(),
     val totalCardioMinutes: Double,
     val totalCardioDistanceKm: Double,
     val averageRunPaceMinPerKm: Double?,
@@ -573,6 +576,8 @@ object AnalyticsEngine {
         val pullUpPoints = sorted.mapNotNull { m -> m.maxPullUps?.let { TrendPoint(m.dateEpochDay, it.toDouble()) } }
         val squatPoints = sorted.mapNotNull { m -> m.maxSquats?.let { TrendPoint(m.dateEpochDay, it.toDouble()) } }
         val plankPoints = sorted.mapNotNull { m -> m.plankSeconds?.let { TrendPoint(m.dateEpochDay, it.toDouble()) } }
+        val run1600mPoints = sorted.mapNotNull { m -> m.run1600mSeconds?.takeIf { it > 0 }?.let { TrendPoint(m.dateEpochDay, it / 60.0) } }
+        val run5kPoints = sorted.mapNotNull { m -> m.run5kSeconds?.takeIf { it > 0 }?.let { TrendPoint(m.dateEpochDay, it / 60.0) } }
 
         val completedCardioExercises = allSessions
             .filter { it.session.status == WorkoutStatus.COMPLETED.name }
@@ -591,29 +596,25 @@ object AnalyticsEngine {
         val totalMin = workoutCardioMin + measCardioMin
         val totalKm = workoutCardioKm + measCardioKm
 
-        // Average run pace MUST only use paired running/walk-jog entries with BOTH valid positive time and distance,
-        // never dividing distance-less sessions or stationary bike time by running distance.
-        val pairedRunWorkoutSets = completedCardioExercises
-            .filterNot { ex ->
-                ex.sessionExercise.exerciseId == "stationary_bike" ||
-                    ex.sessionExercise.exerciseNameSnapshot.contains("bike", ignoreCase = true) ||
-                    ex.sessionExercise.exerciseNameSnapshot.contains("cycl", ignoreCase = true)
-            }
-            .flatMap { it.sets }
-            .filter {
-                it.isCompleted &&
-                    (it.durationSeconds ?: 0) > 0 &&
-                    it.distanceKm != null &&
-                    it.distanceKm.isFinite() &&
-                    it.distanceKm > 0.0
-            }
+        // Average running pace MUST only use records explicitly classified as RUNNING with BOTH valid
+        // positive time and distance. Walking, Cycling, Other, and untagged historical entries still count
+        // toward total cardio volume, never toward running pace.
+        val pairedRunWorkoutSets = workoutCardioSets.filter { set ->
+            set.cardioActivityType == CardioActivityType.RUNNING.name &&
+                (set.durationSeconds ?: 0) > 0 &&
+                set.distanceKm != null &&
+                set.distanceKm.isFinite() &&
+                set.distanceKm > 0.0
+        }
         val pairedRunWorkoutMin = pairedRunWorkoutSets.sumOf { it.durationSeconds!! / 60.0 }
         val pairedRunWorkoutKm = pairedRunWorkoutSets.sumOf { it.distanceKm!! }
 
         val pairedMeasEntries = sorted.filter { m ->
             val dMin = m.cardioDurationMin
             val dKm = m.cardioDistanceKm
-            dMin != null && dMin.isFinite() && dMin > 0.0 && dKm != null && dKm.isFinite() && dKm > 0.0
+            m.cardioActivityType == CardioActivityType.RUNNING.name &&
+                dMin != null && dMin.isFinite() && dMin > 0.0 &&
+                dKm != null && dKm.isFinite() && dKm > 0.0
         }
         val pairedMeasMin = pairedMeasEntries.sumOf { it.cardioDurationMin!! }
         val pairedMeasKm = pairedMeasEntries.sumOf { it.cardioDistanceKm!! }
@@ -629,6 +630,8 @@ object AnalyticsEngine {
             pullUpPoints = pullUpPoints,
             squatPoints = squatPoints,
             plankPoints = plankPoints,
+            run1600mPoints = run1600mPoints,
+            run5kPoints = run5kPoints,
             totalCardioMinutes = totalMin,
             totalCardioDistanceKm = totalKm,
             averageRunPaceMinPerKm = avgPace,

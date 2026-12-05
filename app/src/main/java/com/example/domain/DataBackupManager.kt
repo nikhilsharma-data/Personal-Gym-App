@@ -21,8 +21,8 @@ data class ParsedBackupPayload(
 
 object DataBackupManager {
 
-    private const val BACKUP_VERSION = 2
-    private val SUPPORTED_BACKUP_VERSIONS = 1..2
+    private const val BACKUP_VERSION = 3
+    private val SUPPORTED_BACKUP_VERSIONS = 1..3
 
     suspend fun exportFullJson(dao: GymDao): String {
         val root = JSONObject()
@@ -142,6 +142,7 @@ object DataBackupManager {
                     put("reps", st.reps ?: JSONObject.NULL)
                     put("durationSeconds", st.durationSeconds ?: JSONObject.NULL)
                     put("distanceKm", st.distanceKm ?: JSONObject.NULL)
+                    put("cardioActivityType", st.cardioActivityType ?: JSONObject.NULL)
                     put("rir", st.rir ?: JSONObject.NULL)
                     put("restSeconds", st.restSeconds ?: JSONObject.NULL)
                     put("isCompleted", st.isCompleted)
@@ -185,6 +186,7 @@ object DataBackupManager {
                     put("plankSeconds", m.plankSeconds ?: JSONObject.NULL)
                     put("cardioDistanceKm", m.cardioDistanceKm ?: JSONObject.NULL)
                     put("cardioDurationMin", m.cardioDurationMin ?: JSONObject.NULL)
+                    put("cardioActivityType", m.cardioActivityType ?: JSONObject.NULL)
                     put("notes", m.notes)
                 })
             }
@@ -250,9 +252,9 @@ object DataBackupManager {
         val profile = root.optJSONObject("profile")?.let { p ->
             UserProfileEntity(
                 id = 1,
-                age = p.optInt("age", 25).coerceIn(13, 120),
-                heightCm = p.optDouble("heightCm", 160.0).coerceIn(80.0, 260.0),
-                currentWeightKg = p.optDouble("currentWeightKg", 60.0).coerceIn(25.0, 350.0),
+                age = p.optInt("age", 30).coerceIn(13, 120),
+                heightCm = p.optDouble("heightCm", 170.0).coerceIn(80.0, 260.0),
+                currentWeightKg = p.optDouble("currentWeightKg", 70.0).coerceIn(25.0, 350.0),
                 trainingDaysPerWeek = p.optInt("trainingDaysPerWeek", 3).coerceIn(1, 7),
                 sessionDurationMin = p.optInt("sessionDurationMin", 45).coerceIn(10, 240),
                 sessionDurationMax = p.optInt("sessionDurationMax", 70).coerceIn(15, 300),
@@ -383,6 +385,7 @@ object DataBackupManager {
                     reps = o.optNullableInt("reps")?.takeIf { it >= 0 },
                     durationSeconds = o.optNullableInt("durationSeconds")?.takeIf { it >= 0 },
                     distanceKm = o.optNullableDouble("distanceKm")?.takeIf { it.isFinite() && it >= 0.0 },
+                    cardioActivityType = com.example.data.model.CardioActivityType.fromNameOrNull(o.optNullableString("cardioActivityType"))?.name,
                     rir = o.optNullableInt("rir")?.coerceIn(0, 10),
                     restSeconds = o.optNullableInt("restSeconds")?.takeIf { it >= 0 },
                     isCompleted = o.optBoolean("isCompleted", false),
@@ -432,6 +435,7 @@ object DataBackupManager {
                     plankSeconds = o.optNullableInt("plankSeconds")?.takeIf { it >= 0 },
                     cardioDistanceKm = o.optNullableDouble("cardioDistanceKm")?.takeIf { it.isFinite() && it >= 0.0 },
                     cardioDurationMin = o.optNullableDouble("cardioDurationMin")?.takeIf { it.isFinite() && it >= 0.0 },
+                    cardioActivityType = com.example.data.model.CardioActivityType.fromNameOrNull(o.optNullableString("cardioActivityType"))?.name,
                     notes = o.optString("notes")
                 )
             }
@@ -521,7 +525,7 @@ object DataBackupManager {
         val setsByExercise = dao.getAllSetsOnce().groupBy { it.sessionExerciseId }
 
         val sb = StringBuilder()
-        sb.appendLine("date,week,session_title,status,exercise,equipment,set_number,weight_kg,reps,duration_sec,distance_km,rir,rest_sec,completed,notes")
+        sb.appendLine("date,week,session_title,status,exercise,equipment,set_number,weight_kg,reps,duration_sec,distance_km,cardio_activity_type,rir,rest_sec,completed,notes")
 
         for (session in sessions) {
             val dateStr = LocalDate.ofEpochDay(session.scheduledDateEpochDay).toString()
@@ -542,6 +546,7 @@ object DataBackupManager {
                         set.reps?.toString() ?: "",
                         set.durationSeconds?.toString() ?: "",
                         set.distanceKm?.toString() ?: "",
+                        set.cardioActivityType ?: "",
                         set.rir?.toString() ?: "",
                         set.restSeconds?.toString() ?: "",
                         set.isCompleted.toString(),

@@ -21,7 +21,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         EvidenceSourceEntity::class,
         AiRecommendationEntity::class
     ],
-    version = 2,
+    version = 3,
     exportSchema = true
 )
 abstract class GymDatabase : RoomDatabase() {
@@ -59,7 +59,55 @@ abstract class GymDatabase : RoomDatabase() {
             }
         }
 
-        val ALL_MIGRATIONS: Array<Migration> = arrayOf(MIGRATION_1_2)
+        /**
+         * Non-destructive migration from v2 to v3:
+         * - Preserves all existing workout sets, sessions, and body measurements.
+         * - Adds explicit cardioActivityType (RUNNING, WALKING, CYCLING, OTHER) to workout_sets
+         *   and body_measurements so running pace never mixes walking, cycling, or untagged logs.
+         * - Conservatively backfills existing stationary bike sets as CYCLING and existing
+         *   walk/jog or untagged cardio records as OTHER (never fabricating unverified RUNNING tags).
+         */
+        val MIGRATION_2_3: Migration = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE workout_sets ADD COLUMN cardioActivityType TEXT")
+                db.execSQL("ALTER TABLE body_measurements ADD COLUMN cardioActivityType TEXT")
+                db.execSQL(
+                    """
+                    UPDATE workout_sets
+                    SET cardioActivityType = 'CYCLING'
+                    WHERE sessionExerciseId IN (
+                        SELECT id FROM session_exercises
+                        WHERE exerciseId = 'stationary_bike'
+                           OR LOWER(exerciseNameSnapshot) LIKE '%bike%'
+                           OR LOWER(exerciseNameSnapshot) LIKE '%cycl%'
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    """
+                    UPDATE workout_sets
+                    SET cardioActivityType = 'OTHER'
+                    WHERE cardioActivityType IS NULL
+                      AND sessionExerciseId IN (
+                          SELECT id FROM session_exercises
+                          WHERE exerciseId = 'walk_jog'
+                             OR LOWER(exerciseNameSnapshot) LIKE '%walk%'
+                             OR LOWER(exerciseNameSnapshot) LIKE '%jog%'
+                      )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    """
+                    UPDATE body_measurements
+                    SET cardioActivityType = 'OTHER'
+                    WHERE cardioActivityType IS NULL
+                      AND (cardioDurationMin IS NOT NULL OR cardioDistanceKm IS NOT NULL)
+                    """.trimIndent()
+                )
+            }
+        }
+
+        val ALL_MIGRATIONS: Array<Migration> = arrayOf(MIGRATION_1_2, MIGRATION_2_3)
 
         @Volatile
         private var INSTANCE: GymDatabase? = null

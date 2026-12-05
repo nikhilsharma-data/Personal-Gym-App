@@ -7,19 +7,18 @@ import androidx.room.PrimaryKey
 @Entity(tableName = "user_profile")
 data class UserProfileEntity(
     @PrimaryKey val id: Int = 1,
-    val age: Int = 25,
-    val heightCm: Double = 160.0,
-    val currentWeightKg: Double = 60.0,
+    val age: Int = 30,
+    val heightCm: Double = 170.0,
+    val currentWeightKg: Double = 70.0,
     val trainingDaysPerWeek: Int = 3,
     val sessionDurationMin: Int = 45,
-    val sessionDurationMax: Int = 70,
-    val primaryGoal: String = "Athletic, strong, lean and physically capable body",
+    val sessionDurationMax: Int = 60,
+    val primaryGoal: String = "Build balanced strength, muscle, and aerobic fitness",
     val secondaryGoals: String = listOf(
-        "Improve muscular strength",
-        "Build muscle in shoulders, upper back, lats, chest, arms and legs",
+        "Build full-body muscular strength",
+        "Develop balanced upper- and lower-body muscle",
         "Improve cardiovascular endurance",
-        "Reduce waist circumference gradually",
-        "Improve general fitness and functional performance"
+        "Maintain sustainable training consistency"
     ).joinToString("\n"),
     val benchmarkRun1600mSec: Int = 420,
     val benchmarkRun5kSec: Int = 1620,
@@ -27,7 +26,7 @@ data class UserProfileEntity(
     val benchmarkPullUps: Int = 6,
     val benchmarkBodyweightSquats: Int = 40,
     val benchmarkPlankSec: Int = 60,
-    val trainingBackground: String = "Restarted gym training; wants structured, progressive, evidence-based training rather than random daily workouts. Trains ~3 days/week in 45–70 minute sessions.",
+    val trainingBackground: String = "Structured 3-day/week full-body training template (sample defaults — customize in Settings).",
     val currentInjuries: String = "",
     val painTriggers: String = "",
     val exercisesToAvoid: String = "",
@@ -150,6 +149,7 @@ data class WorkoutSetEntity(
     val reps: Int? = null,
     val durationSeconds: Int? = null,
     val distanceKm: Double? = null,
+    val cardioActivityType: String? = null, // CardioActivityType.name for cardiovascular sets
     val rir: Int? = null,
     val restSeconds: Int? = null,
     val isCompleted: Boolean = false,
@@ -190,6 +190,7 @@ data class BodyMeasurementEntity(
     val plankSeconds: Int? = null,
     val cardioDistanceKm: Double? = null,
     val cardioDurationMin: Double? = null,
+    val cardioActivityType: String? = null, // CardioActivityType.name for logged cardio entries
     val notes: String = ""
 )
 

@@ -27,6 +27,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import com.example.data.local.*
+import com.example.data.model.CardioActivityType
 import com.example.data.model.WorkoutStatus
 import com.example.domain.*
 import com.example.ui.GymAppUiState
@@ -387,24 +388,32 @@ fun WorkoutLoggerScreen(
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
-                        text = "Matched by movement pattern & available gym equipment:",
+                        text = "Strictly matched by movement pattern, available equipment & exercise restrictions:",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
-                    suggestions.take(6).forEach { s ->
-                        Surface(
-                            shape = RoundedCornerShape(12.dp),
-                            color = MaterialTheme.colorScheme.surfaceVariant,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable {
-                                    viewModel.replaceExercise(target.sessionExercise, s.exercise)
-                                    replaceTarget = null
+                    if (suggestions.isEmpty()) {
+                        Text(
+                            text = "No compatible same-pattern alternatives available under your current restrictions.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error
+                        )
+                    } else {
+                        suggestions.take(6).forEach { s ->
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = MaterialTheme.colorScheme.surfaceVariant,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable {
+                                        viewModel.replaceExercise(target.sessionExercise, s.exercise)
+                                        replaceTarget = null
+                                    }
+                            ) {
+                                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    Text(s.exercise.name, style = MaterialTheme.typography.titleSmall)
+                                    Text(s.matchReason, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                 }
-                        ) {
-                            Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                Text(s.exercise.name, style = MaterialTheme.typography.titleSmall)
-                                Text(s.matchReason, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                             }
                         }
                     }
@@ -695,6 +704,32 @@ private fun ExerciseLogCard(
                         Text(progression.recommendation, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurface)
                         Text(progression.observed, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         EvidencePill(progression.evidenceBasis)
+                    }
+                }
+            }
+
+            if (useMinutesForDuration && item.sets.isNotEmpty()) {
+                val selectedActivity = CardioActivityType.fromNameOrNull(item.sets.first().cardioActivityType)
+                    ?: CardioActivityType.OTHER
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(
+                        text = "Activity Type (only Running counts toward Avg Run Pace)",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        items(CardioActivityType.entries) { type ->
+                            FilterChip(
+                                selected = selectedActivity == type,
+                                onClick = {
+                                    item.sets.forEach { set ->
+                                        onUpdateSet(set.copy(cardioActivityType = type.name), false)
+                                    }
+                                },
+                                label = { Text(type.displayName) },
+                                modifier = Modifier.testTag("cardio_type_${se.id}_${type.name.lowercase()}")
+                            )
+                        }
                     }
                 }
             }

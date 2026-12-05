@@ -3,6 +3,7 @@ package com.example.ui.screens
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
@@ -16,6 +17,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import com.example.data.local.BodyMeasurementEntity
+import com.example.data.model.CardioActivityType
 import com.example.domain.AnalyticsEngine
 import com.example.ui.GymAppUiState
 import com.example.ui.GymViewModel
@@ -134,7 +136,8 @@ fun BodyMeasurementsScreen(
                             m.run1600mSeconds?.let { add("1.6k: ${AnalyticsEngine.formatDuration(it)}") }
                             m.run5kSeconds?.let { add("5k: ${AnalyticsEngine.formatDuration(it)}") }
                             if (m.cardioDistanceKm != null || m.cardioDurationMin != null) {
-                                add("Cardio: ${m.cardioDistanceKm?.let { "${AnalyticsEngine.formatKg(it)} km" } ?: ""} ${m.cardioDurationMin?.let { "${AnalyticsEngine.formatKg(it)} min" } ?: ""}".trim())
+                                val typeLabel = CardioActivityType.fromNameOrNull(m.cardioActivityType)?.displayName ?: "Cardio"
+                                add("$typeLabel: ${m.cardioDistanceKm?.let { "${AnalyticsEngine.formatKg(it)} km" } ?: ""} ${m.cardioDurationMin?.let { "${AnalyticsEngine.formatKg(it)} min" } ?: ""}".trim())
                             }
                         }
                         Text(metrics.joinToString(" • "), style = MaterialTheme.typography.bodySmall.copy(fontFamily = MonoFontFamily))
@@ -161,6 +164,7 @@ fun BodyMeasurementsScreen(
         var run5kMin by remember { mutableStateOf("") }
         var cardioKm by remember { mutableStateOf("") }
         var cardioMin by remember { mutableStateOf("") }
+        var cardioType by remember { mutableStateOf(CardioActivityType.OTHER) }
         var notes by remember { mutableStateOf("") }
 
         AlertDialog(
@@ -202,12 +206,33 @@ fun BodyMeasurementsScreen(
                         }
                     }
                     item {
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text(
+                                text = "Cardio Activity Type (Running counts toward Avg Run Pace)",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                items(CardioActivityType.entries) { type ->
+                                    FilterChip(
+                                        selected = cardioType == type,
+                                        onClick = { cardioType = type },
+                                        label = { Text(type.displayName) },
+                                        modifier = Modifier.testTag("measurement_cardio_type_${type.name.lowercase()}")
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    item {
                         OutlinedTextField(value = notes, onValueChange = { notes = it }, label = { Text("Notes") }, modifier = Modifier.fillMaxWidth())
                     }
                 }
             },
             confirmButton = {
                 Button(onClick = {
+                    val parsedKm = cardioKm.toDoubleOrNull()
+                    val parsedMin = cardioMin.toDoubleOrNull()
                     viewModel.saveMeasurement(
                         BodyMeasurementEntity(
                             dateEpochDay = LocalDate.now().toEpochDay(),
@@ -219,8 +244,9 @@ fun BodyMeasurementsScreen(
                             plankSeconds = plankSec.toIntOrNull(),
                             run1600mSeconds = run1600Min.toDoubleOrNull()?.let { (it * 60).toInt() },
                             run5kSeconds = run5kMin.toDoubleOrNull()?.let { (it * 60).toInt() },
-                            cardioDistanceKm = cardioKm.toDoubleOrNull(),
-                            cardioDurationMin = cardioMin.toDoubleOrNull(),
+                            cardioDistanceKm = parsedKm,
+                            cardioDurationMin = parsedMin,
+                            cardioActivityType = if (parsedKm != null || parsedMin != null) cardioType.name else null,
                             notes = notes.trim()
                         )
                     )

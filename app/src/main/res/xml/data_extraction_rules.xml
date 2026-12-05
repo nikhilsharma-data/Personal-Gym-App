@@ -15,9 +15,9 @@
         <exclude domain="sharedpref" path="." />
     </cloud-backup>
     <device-transfer>
+        <!-- Allowlist: only the private Room DB is included; sharedpref and all other domains are excluded by default. -->
         <include domain="database" path="gym_companion_private.db" />
         <include domain="database" path="gym_companion_private.db-wal" />
         <include domain="database" path="gym_companion_private.db-shm" />
-        <exclude domain="sharedpref" path="." />
     </device-transfer>
 </data-extraction-rules>

@@ -20,6 +20,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import com.example.data.model.CardioActivityType
 import com.example.data.model.WorkoutStatus
 import com.example.domain.AnalyticsEngine
 import com.example.domain.SessionWithDetails
@@ -27,18 +28,24 @@ import com.example.ui.GymAppUiState
 import com.example.ui.GymViewModel
 import com.example.ui.components.SectionHeader
 import com.example.ui.theme.MonoFontFamily
+import java.time.Clock
 import java.time.LocalDate
 import java.time.YearMonth
 import java.time.format.DateTimeFormatter
+
+internal fun currentCalendarMonth(clock: Clock = Clock.systemDefaultZone()): YearMonth = YearMonth.now(clock)
+
+internal fun currentCalendarDate(clock: Clock = Clock.systemDefaultZone()): LocalDate = LocalDate.now(clock)
 
 @Composable
 fun WorkoutCalendarScreen(
     state: GymAppUiState,
     viewModel: GymViewModel,
-    onOpenSession: (Long) -> Unit
+    onOpenSession: (Long) -> Unit,
+    clock: Clock = Clock.systemDefaultZone()
 ) {
-    var displayedMonth by remember { mutableStateOf(YearMonth.now()) }
-    var selectedDate by remember { mutableStateOf(LocalDate.now()) }
+    var displayedMonth by remember { mutableStateOf(currentCalendarMonth(clock)) }
+    var selectedDate by remember { mutableStateOf(currentCalendarDate(clock)) }
     var rescheduleTarget by remember { mutableStateOf<SessionWithDetails?>(null) }
 
     val sessionsByDate = remember(state.sessionsWithDetails) {
@@ -342,7 +349,10 @@ fun WorkoutHistoryScreen(
                             } else {
                                 val setStr = ex.sets.filter { !it.isWarmup }.joinToString(" | ") { s ->
                                     if (s.durationSeconds != null && s.reps == null) {
-                                        AnalyticsEngine.formatDuration(s.durationSeconds)
+                                        val act = CardioActivityType.fromNameOrNull(s.cardioActivityType)?.displayName
+                                        val dist = s.distanceKm?.let { " • ${AnalyticsEngine.formatKg(it)} km" } ?: ""
+                                        val prefix = if (act != null) "$act: " else ""
+                                        "$prefix${AnalyticsEngine.formatDuration(s.durationSeconds)}$dist"
                                     } else {
                                         val w = s.weightKg?.let { "${AnalyticsEngine.formatKg(it)} kg" } ?: "Not recorded"
                                         val r = "${s.reps ?: 0} reps"

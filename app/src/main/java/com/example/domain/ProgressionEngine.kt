@@ -1,6 +1,7 @@
 package com.example.domain
 
 import com.example.data.local.ReadinessCheckInEntity
+import com.example.data.model.EquipmentCategory
 import com.example.data.model.MovementPattern
 import com.example.data.model.ProgressionSignal
 import com.example.data.model.WorkoutStatus
@@ -306,6 +307,36 @@ object ProgressionEngine {
                 evidenceBasis = "Practical Heuristic",
                 citation = "Double-progression principle adapted for counterbalanced assistance machines",
                 suggestedNextWeightKg = minAssist
+            )
+        }
+
+        // 3.5 Timed exercises (planks, holds, carries, and timed conditioning) use duration-based progression
+        val isTimedExercise = latestEx.libraryExercise?.isTimeBased == true ||
+            exerciseId in BodyweightAndTimedProgression.TIMED_EXERCISE_IDS ||
+            (weightedLatest.isEmpty() && latestSets.any { (it.durationSeconds ?: 0) > 0 && it.reps == null })
+        if (isTimedExercise) {
+            return BodyweightAndTimedProgression.evaluateTimedExercise(
+                exerciseId = exerciseId,
+                exerciseName = exerciseName,
+                normalizedEq = normalizedEq,
+                matchingHistory = matchingHistory,
+                latestEx = latestEx,
+                recentLowRecovery = recentLowRecovery
+            )
+        }
+
+        // 3.6 Bodyweight rep exercises (push-ups, pull-ups, bodyweight squats, etc.) progress reps & leverage
+        // when no external load (weightKg > 0) is logged; once external weight is added, weighted double-progression applies.
+        val isBodyweightExercise = latestEx.libraryExercise?.equipmentCategory == EquipmentCategory.BODYWEIGHT.name ||
+            exerciseId in BodyweightAndTimedProgression.BODYWEIGHT_REP_EXERCISE_IDS
+        if (weightedLatest.isEmpty() && isBodyweightExercise) {
+            return BodyweightAndTimedProgression.evaluateBodyweightExercise(
+                exerciseId = exerciseId,
+                exerciseName = exerciseName,
+                normalizedEq = normalizedEq,
+                matchingHistory = matchingHistory,
+                latestEx = latestEx,
+                recentLowRecovery = recentLowRecovery
             )
         }
 

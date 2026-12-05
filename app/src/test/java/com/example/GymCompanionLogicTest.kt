@@ -1,14 +1,21 @@
 package com.example
 
 import com.example.data.local.*
+import com.example.data.model.CardioActivityType
 import com.example.data.model.MovementPattern
 import com.example.data.model.MuscleGroup
 import com.example.data.model.ProgressionSignal
 import com.example.data.model.WorkoutStatus
 import com.example.domain.*
+import com.example.ui.screens.currentCalendarDate
+import com.example.ui.screens.currentCalendarMonth
 import org.junit.Assert.*
 import org.junit.Test
+import java.time.Clock
+import java.time.Instant
 import java.time.LocalDate
+import java.time.YearMonth
+import java.time.ZoneOffset
 
 class GymCompanionLogicTest {
 
@@ -603,45 +610,70 @@ class GymCompanionLogicTest {
     }
 
     @Test
-    fun fitnessAnalytics_runPaceExcludesStationaryBikeAndDistancelessCardio() {
+    fun fitnessAnalytics_runPaceUsesOnlyExplicitRunningRecords() {
         val d1 = LocalDate.of(2026, 12, 1).toEpochDay()
         val d2 = LocalDate.of(2026, 12, 3).toEpochDay()
         val d3 = LocalDate.of(2026, 12, 5).toEpochDay()
+        val d4 = LocalDate.of(2026, 12, 6).toEpochDay()
 
-        val walkNoDist = buildSession(
+        val walkWithDist = buildSession(
             sessionId = 10, epochDay = d1, exerciseId = "walk_jog", exerciseName = "Walk/Jog",
             equipmentUsed = "Treadmill / Track", targetSets = 1,
             sets = listOf(
-                WorkoutSetEntity(sessionExerciseId = 0, setNumber = 1, durationSeconds = 1440, distanceKm = null, isCompleted = true)
+                WorkoutSetEntity(
+                    sessionExerciseId = 0, setNumber = 1, durationSeconds = 1800, distanceKm = 2.5,
+                    cardioActivityType = CardioActivityType.WALKING.name, isCompleted = true
+                )
             )
         )
         val bikeWithDist = buildSession(
             sessionId = 11, epochDay = d2, exerciseId = "stationary_bike", exerciseName = "Stationary Bike",
             equipmentUsed = "Stationary Bike", targetSets = 1,
             sets = listOf(
-                WorkoutSetEntity(sessionExerciseId = 0, setNumber = 1, durationSeconds = 1200, distanceKm = 8.0, isCompleted = true)
+                WorkoutSetEntity(
+                    sessionExerciseId = 0, setNumber = 1, durationSeconds = 1200, distanceKm = 8.0,
+                    cardioActivityType = CardioActivityType.CYCLING.name, isCompleted = true
+                )
+            )
+        )
+        val untaggedOther = buildSession(
+            sessionId = 13, epochDay = d4, exerciseId = "walk_jog", exerciseName = "Walk/Jog",
+            equipmentUsed = "Treadmill / Track", targetSets = 1,
+            sets = listOf(
+                WorkoutSetEntity(
+                    sessionExerciseId = 0, setNumber = 1, durationSeconds = 900, distanceKm = 1.5,
+                    cardioActivityType = CardioActivityType.OTHER.name, isCompleted = true
+                )
             )
         )
         val runWithDist = buildSession(
             sessionId = 12, epochDay = d3, exerciseId = "walk_jog", exerciseName = "Walk/Jog",
             equipmentUsed = "Treadmill / Track", targetSets = 1,
             sets = listOf(
-                WorkoutSetEntity(sessionExerciseId = 0, setNumber = 1, durationSeconds = 720, distanceKm = 2.0, isCompleted = true)
+                WorkoutSetEntity(
+                    sessionExerciseId = 0, setNumber = 1, durationSeconds = 720, distanceKm = 2.0,
+                    cardioActivityType = CardioActivityType.RUNNING.name, isCompleted = true
+                )
             )
         )
-        val extraMeasurementNoDist = BodyMeasurementEntity(
-            id = 1, dateEpochDay = d3, cardioDurationMin = 15.0, cardioDistanceKm = null
+        val extraMeasurementWalk = BodyMeasurementEntity(
+            id = 1, dateEpochDay = d3, cardioDurationMin = 15.0, cardioDistanceKm = 1.0,
+            cardioActivityType = CardioActivityType.WALKING.name
+        )
+        val extraMeasurementUntagged = BodyMeasurementEntity(
+            id = 2, dateEpochDay = d4, cardioDurationMin = 10.0, cardioDistanceKm = 1.0,
+            cardioActivityType = null
         )
 
         val fitness = AnalyticsEngine.computeFitnessAnalytics(
-            measurements = listOf(extraMeasurementNoDist),
-            allSessions = listOf(walkNoDist, bikeWithDist, runWithDist)
+            measurements = listOf(extraMeasurementWalk, extraMeasurementUntagged),
+            allSessions = listOf(walkWithDist, bikeWithDist, untaggedOther, runWithDist)
         )
 
-        // Total cardio includes all cardio time (24 + 20 + 12 + 15 = 71 min) and all distance (8 + 2 = 10 km)
-        assertEquals(71.0, fitness.totalCardioMinutes, 0.01)
-        assertEquals(10.0, fitness.totalCardioDistanceKm, 0.01)
-        // Average RUN pace uses ONLY paired non-cycling run duration & distance: 12 min / 2.0 km = 6.0 min/km
+        // Total cardio includes all cardio time (30 + 20 + 15 + 12 + 15 + 10 = 102 min) and distance (2.5 + 8 + 1.5 + 2 + 1 + 1 = 16 km)
+        assertEquals(102.0, fitness.totalCardioMinutes, 0.01)
+        assertEquals(16.0, fitness.totalCardioDistanceKm, 0.01)
+        // Average RUN pace uses ONLY explicit RUNNING records with distance & duration: 12 min / 2.0 km = 6.0 min/km
         assertNotNull(fitness.averageRunPaceMinPerKm)
         assertEquals(6.0, fitness.averageRunPaceMinPerKm!!, 0.01)
     }
@@ -849,5 +881,274 @@ class GymCompanionLogicTest {
         assertEquals(1, adherence.completedSessions)
         assertEquals(2, adherence.dueSessions)
         assertEquals(50.0, adherence.adherencePercent, 0.01)
+    }
+
+    // -------------------------------------------------------------------------
+    // Code Review Sprint: Bodyweight/Timed Progression, Strict Substitutions,
+    // Squat/1.6k/5k Trends, and Current Calendar Month
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun progression_bodyweightExercisesProgressRepsHoldOnMissingRirLowReadinessAndDetectRegression() {
+        val d1 = LocalDate.of(2027, 1, 4).toEpochDay()
+        val d2 = LocalDate.of(2027, 1, 8).toEpochDay()
+        val d3 = LocalDate.of(2027, 1, 12).toEpochDay()
+
+        // 1. Push-ups: single qualifying top-rep session -> hold 1 session to confirm
+        val push1 = buildSession(
+            sessionId = 1, epochDay = d1, exerciseId = "push_ups", exerciseName = "Push-Ups",
+            equipmentUsed = "Floor Mat & Open Bodyweight Space", targetSets = 3, targetRepMin = 8, targetRepMax = 15,
+            sets = listOf(
+                WorkoutSetEntity(sessionExerciseId = 0, setNumber = 1, weightKg = null, reps = 15, rir = 2, isCompleted = true),
+                WorkoutSetEntity(sessionExerciseId = 0, setNumber = 2, weightKg = null, reps = 15, rir = 2, isCompleted = true),
+                WorkoutSetEntity(sessionExerciseId = 0, setNumber = 3, weightKg = null, reps = 15, rir = 2, isCompleted = true)
+            )
+        )
+        val pushSingle = ProgressionEngine.evaluateExercise("push_ups", "Floor Mat & Open Bodyweight Space", listOf(push1), emptyList(), asOfEpochDay = d1)
+        assertEquals(ProgressionSignal.PROGRESS_REPS, pushSingle.signal)
+
+        // 2. Push-ups: 2 consecutive qualifying sessions with verified RIR -> PROGRESS_LOAD (harder variation / external load)
+        val push2 = buildSession(
+            sessionId = 2, epochDay = d2, exerciseId = "push_ups", exerciseName = "Push-Ups",
+            equipmentUsed = "Floor Mat & Open Bodyweight Space", targetSets = 3, targetRepMin = 8, targetRepMax = 15,
+            sets = listOf(
+                WorkoutSetEntity(sessionExerciseId = 0, setNumber = 1, weightKg = null, reps = 15, rir = 2, isCompleted = true),
+                WorkoutSetEntity(sessionExerciseId = 0, setNumber = 2, weightKg = null, reps = 15, rir = 2, isCompleted = true),
+                WorkoutSetEntity(sessionExerciseId = 0, setNumber = 3, weightKg = null, reps = 16, rir = 2, isCompleted = true)
+            )
+        )
+        val pushConfirmed = ProgressionEngine.evaluateExercise("push_ups", "Floor Mat & Open Bodyweight Space", listOf(push1, push2), emptyList(), asOfEpochDay = d2)
+        assertEquals(ProgressionSignal.PROGRESS_LOAD, pushConfirmed.signal)
+        assertTrue(pushConfirmed.recommendation.contains("variation", ignoreCase = true))
+
+        // 3. Bodyweight Squat: missing RIR must NEVER advance difficulty
+        val sqMissingRir = buildSession(
+            sessionId = 3, epochDay = d2, exerciseId = "bodyweight_squat", exerciseName = "Bodyweight Squat",
+            equipmentUsed = "Floor Mat & Open Bodyweight Space", targetSets = 2, targetRepMin = 12, targetRepMax = 20,
+            sets = listOf(
+                WorkoutSetEntity(sessionExerciseId = 0, setNumber = 1, weightKg = null, reps = 20, rir = null, isCompleted = true),
+                WorkoutSetEntity(sessionExerciseId = 0, setNumber = 2, weightKg = null, reps = 20, rir = null, isCompleted = true)
+            )
+        )
+        val sqMissingRes = ProgressionEngine.evaluateExercise("bodyweight_squat", "Floor Mat & Open Bodyweight Space", listOf(sqMissingRir), emptyList(), asOfEpochDay = d2)
+        assertEquals(ProgressionSignal.PROGRESS_REPS, sqMissingRes.signal)
+        assertTrue(sqMissingRes.recommendation.contains("RIR", ignoreCase = true))
+
+        // 4. Low readiness blocks bodyweight progression
+        val lowReadiness = listOf(
+            ReadinessCheckInEntity(id = 1, dateEpochDay = d2, energyLevel = 3, sleepHours = 5.0, sleepQuality = 4, stressLevel = 8)
+        )
+        val pushHeldLowRec = ProgressionEngine.evaluateExercise("push_ups", "Floor Mat & Open Bodyweight Space", listOf(push1, push2), lowReadiness, asOfEpochDay = d2)
+        assertEquals(ProgressionSignal.FATIGUE_CAUTION, pushHeldLowRec.signal)
+
+        // 5. Bodyweight Pull-Up: 3 consecutive declining sessions -> REPEATED_REGRESSION
+        val pu1 = buildSession(
+            sessionId = 10, epochDay = d1, exerciseId = "pull_ups", exerciseName = "Bodyweight Pull-Up",
+            equipmentUsed = "Overhead Pull-Up Bar", targetSets = 2, targetRepMin = 4, targetRepMax = 8,
+            sets = listOf(
+                WorkoutSetEntity(sessionExerciseId = 0, setNumber = 1, weightKg = null, reps = 7, rir = 2, isCompleted = true),
+                WorkoutSetEntity(sessionExerciseId = 0, setNumber = 2, weightKg = null, reps = 7, rir = 2, isCompleted = true)
+            )
+        )
+        val pu2 = buildSession(
+            sessionId = 11, epochDay = d2, exerciseId = "pull_ups", exerciseName = "Bodyweight Pull-Up",
+            equipmentUsed = "Overhead Pull-Up Bar", targetSets = 2, targetRepMin = 4, targetRepMax = 8,
+            sets = listOf(
+                WorkoutSetEntity(sessionExerciseId = 0, setNumber = 1, weightKg = null, reps = 6, rir = 1, isCompleted = true),
+                WorkoutSetEntity(sessionExerciseId = 0, setNumber = 2, weightKg = null, reps = 6, rir = 1, isCompleted = true)
+            )
+        )
+        val pu3 = buildSession(
+            sessionId = 12, epochDay = d3, exerciseId = "pull_ups", exerciseName = "Bodyweight Pull-Up",
+            equipmentUsed = "Overhead Pull-Up Bar", targetSets = 2, targetRepMin = 4, targetRepMax = 8,
+            sets = listOf(
+                WorkoutSetEntity(sessionExerciseId = 0, setNumber = 1, weightKg = null, reps = 5, rir = 1, isCompleted = true),
+                WorkoutSetEntity(sessionExerciseId = 0, setNumber = 2, weightKg = null, reps = 4, rir = 0, isCompleted = true)
+            )
+        )
+        val puNormalDip = ProgressionEngine.evaluateExercise("pull_ups", "Overhead Pull-Up Bar", listOf(pu1, pu2), emptyList(), asOfEpochDay = d2)
+        assertEquals(ProgressionSignal.MAINTAIN_NORMAL_VARIATION, puNormalDip.signal)
+
+        val puReg = ProgressionEngine.evaluateExercise("pull_ups", "Overhead Pull-Up Bar", listOf(pu1, pu2, pu3), emptyList(), asOfEpochDay = d3)
+        assertEquals(ProgressionSignal.REPEATED_REGRESSION, puReg.signal)
+    }
+
+    @Test
+    fun progression_timedExercisesProgressHoldsCarriesAndCardioSeparately() {
+        val d1 = LocalDate.of(2027, 1, 4).toEpochDay()
+        val d2 = LocalDate.of(2027, 1, 8).toEpochDay()
+        val d3 = LocalDate.of(2027, 1, 12).toEpochDay()
+
+        // 1. Front Plank (seconds-based): 1 session at 45s -> confirm next session; 2 sessions at 45s -> PROGRESS_LOAD
+        val plank1 = buildSession(
+            sessionId = 20, epochDay = d1, exerciseId = "front_plank", exerciseName = "Front Plank",
+            equipmentUsed = "Floor Mat & Open Bodyweight Space", targetSets = 2, targetRepMin = 25, targetRepMax = 45,
+            sets = listOf(
+                WorkoutSetEntity(sessionExerciseId = 0, setNumber = 1, weightKg = null, reps = null, durationSeconds = 45, isCompleted = true),
+                WorkoutSetEntity(sessionExerciseId = 0, setNumber = 2, weightKg = null, reps = null, durationSeconds = 45, isCompleted = true)
+            )
+        )
+        val plank2 = buildSession(
+            sessionId = 21, epochDay = d2, exerciseId = "front_plank", exerciseName = "Front Plank",
+            equipmentUsed = "Floor Mat & Open Bodyweight Space", targetSets = 2, targetRepMin = 25, targetRepMax = 45,
+            sets = listOf(
+                WorkoutSetEntity(sessionExerciseId = 0, setNumber = 1, weightKg = null, reps = null, durationSeconds = 45, isCompleted = true),
+                WorkoutSetEntity(sessionExerciseId = 0, setNumber = 2, weightKg = null, reps = null, durationSeconds = 50, isCompleted = true)
+            )
+        )
+
+        val plankSingle = ProgressionEngine.evaluateExercise("front_plank", "Floor Mat & Open Bodyweight Space", listOf(plank1), emptyList(), asOfEpochDay = d1)
+        assertEquals(ProgressionSignal.PROGRESS_REPS, plankSingle.signal)
+
+        val plankDouble = ProgressionEngine.evaluateExercise("front_plank", "Floor Mat & Open Bodyweight Space", listOf(plank1, plank2), emptyList(), asOfEpochDay = d2)
+        assertEquals(ProgressionSignal.PROGRESS_LOAD, plankDouble.signal)
+        assertTrue(plankDouble.recommendation.contains("+5–10s"))
+
+        // Low readiness holds plank progression
+        val lowReadiness = listOf(
+            ReadinessCheckInEntity(id = 1, dateEpochDay = d2, energyLevel = 3, sleepHours = 5.0, sleepQuality = 4, stressLevel = 8)
+        )
+        val plankLowRec = ProgressionEngine.evaluateExercise("front_plank", "Floor Mat & Open Bodyweight Space", listOf(plank1, plank2), lowReadiness, asOfEpochDay = d2)
+        assertEquals(ProgressionSignal.FATIGUE_CAUTION, plankLowRec.signal)
+
+        // 3 consecutive declining plank holds -> REPEATED_REGRESSION
+        val pDrop1 = buildSession(
+            sessionId = 22, epochDay = d1, exerciseId = "front_plank", exerciseName = "Front Plank",
+            equipmentUsed = "Floor Mat & Open Bodyweight Space", targetSets = 2, targetRepMin = 25, targetRepMax = 45,
+            sets = listOf(
+                WorkoutSetEntity(sessionExerciseId = 0, setNumber = 1, durationSeconds = 40, isCompleted = true),
+                WorkoutSetEntity(sessionExerciseId = 0, setNumber = 2, durationSeconds = 40, isCompleted = true)
+            )
+        )
+        val pDrop2 = buildSession(
+            sessionId = 23, epochDay = d2, exerciseId = "front_plank", exerciseName = "Front Plank",
+            equipmentUsed = "Floor Mat & Open Bodyweight Space", targetSets = 2, targetRepMin = 25, targetRepMax = 45,
+            sets = listOf(
+                WorkoutSetEntity(sessionExerciseId = 0, setNumber = 1, durationSeconds = 35, isCompleted = true),
+                WorkoutSetEntity(sessionExerciseId = 0, setNumber = 2, durationSeconds = 35, isCompleted = true)
+            )
+        )
+        val pDrop3 = buildSession(
+            sessionId = 24, epochDay = d3, exerciseId = "front_plank", exerciseName = "Front Plank",
+            equipmentUsed = "Floor Mat & Open Bodyweight Space", targetSets = 2, targetRepMin = 25, targetRepMax = 45,
+            sets = listOf(
+                WorkoutSetEntity(sessionExerciseId = 0, setNumber = 1, durationSeconds = 28, isCompleted = true),
+                WorkoutSetEntity(sessionExerciseId = 0, setNumber = 2, durationSeconds = 28, isCompleted = true)
+            )
+        )
+        val plankReg = ProgressionEngine.evaluateExercise("front_plank", "Floor Mat & Open Bodyweight Space", listOf(pDrop1, pDrop2, pDrop3), emptyList(), asOfEpochDay = d3)
+        assertEquals(ProgressionSignal.REPEATED_REGRESSION, plankReg.signal)
+
+        // 2. Minute-based cardio (Walk/Jog): 2 consecutive 20-min sessions -> PROGRESS_LOAD (+2 min)
+        val cardio1 = buildSession(
+            sessionId = 30, epochDay = d1, exerciseId = "walk_jog", exerciseName = "Walk/Jog",
+            equipmentUsed = "Treadmill / Track", targetSets = 1, targetRepMin = 12, targetRepMax = 20,
+            sets = listOf(
+                WorkoutSetEntity(
+                    sessionExerciseId = 0, setNumber = 1, durationSeconds = 1200, distanceKm = 3.0,
+                    cardioActivityType = CardioActivityType.RUNNING.name, isCompleted = true
+                )
+            )
+        )
+        val cardio2 = buildSession(
+            sessionId = 31, epochDay = d2, exerciseId = "walk_jog", exerciseName = "Walk/Jog",
+            equipmentUsed = "Treadmill / Track", targetSets = 1, targetRepMin = 12, targetRepMax = 20,
+            sets = listOf(
+                WorkoutSetEntity(
+                    sessionExerciseId = 0, setNumber = 1, durationSeconds = 1200, distanceKm = 3.1,
+                    cardioActivityType = CardioActivityType.RUNNING.name, isCompleted = true
+                )
+            )
+        )
+        val cardioProg = ProgressionEngine.evaluateExercise("walk_jog", "Treadmill / Track", listOf(cardio1, cardio2), emptyList(), asOfEpochDay = d2)
+        assertEquals(ProgressionSignal.PROGRESS_LOAD, cardioProg.signal)
+        assertTrue(cardioProg.recommendation.contains("+2 min"))
+    }
+
+    @Test
+    fun substitutionEngine_strictlyEnforcesMovementPatternEquipmentAndNormalizedRestrictions() {
+        // 1. Even if similarExerciseIdsCsv mentions cross-pattern exercises, ONLY exact movementPattern is allowed
+        val legPress = exerciseMap["leg_press"]!! // similarExerciseIdsCsv contains dumbbell_split_squat (SINGLE_LEG)
+        val squatAlts = ExerciseSubstitutionEngine.suggestAlternatives(
+            currentExercise = legPress,
+            allExercises = SeedExercises.all,
+            equipmentInventory = SeedData.defaultEquipment,
+            profile = UserProfileEntity()
+        )
+        assertTrue(squatAlts.isNotEmpty())
+        assertTrue(
+            "Every substitute MUST strictly match movementPattern=${legPress.movementPattern}",
+            squatAlts.all { it.exercise.movementPattern == legPress.movementPattern }
+        )
+        assertTrue(squatAlts.none { it.exercise.id == "dumbbell_split_squat" })
+
+        // 2. When available same-pattern alternatives exist, unavailable equipment is excluded
+        val noBarbellOrSmith = SeedData.defaultEquipment.map {
+            if (it.id in setOf("eq_barbell_rack", "eq_smith_machine")) it.copy(isAvailable = false) else it
+        }
+        val availableSquatAlts = ExerciseSubstitutionEngine.suggestAlternatives(
+            currentExercise = legPress,
+            allExercises = SeedExercises.all,
+            equipmentInventory = noBarbellOrSmith,
+            profile = UserProfileEntity()
+        )
+        assertTrue(availableSquatAlts.isNotEmpty())
+        assertTrue("Unavailable equipment must be filtered out when available options exist", availableSquatAlts.all { it.equipmentAvailable })
+        assertTrue(availableSquatAlts.any { it.exercise.id == "bodyweight_squat" })
+        assertTrue(availableSquatAlts.none { it.exercise.id == "barbell_back_squat" })
+
+        // 3. Normalized exercisesToAvoid excludes hyphen/underscore/plural variants
+        val chestPress = exerciseMap["machine_chest_press"]!!
+        val restrictedProfile = UserProfileEntity(exercisesToAvoid = "push-up, dumbbell_bench_press")
+        val restrictedAlts = ExerciseSubstitutionEngine.suggestAlternatives(
+            currentExercise = chestPress,
+            allExercises = SeedExercises.all,
+            equipmentInventory = SeedData.defaultEquipment,
+            profile = restrictedProfile
+        )
+        assertTrue(restrictedAlts.none { it.exercise.id == "push_ups" })
+        assertTrue(restrictedAlts.none { it.exercise.id == "dumbbell_bench_press" })
+        assertTrue(restrictedAlts.any { it.exercise.id == "incline_dumbbell_press" })
+
+        // 4. Every MovementPattern in SeedExercises has at least 2 exercises for safe same-pattern swaps
+        val byPattern = SeedExercises.all.groupBy { it.movementPattern }
+        for (pattern in MovementPattern.entries) {
+            val count = byPattern[pattern.name]?.size ?: 0
+            assertTrue("MovementPattern ${pattern.name} should have >= 2 exercises (found $count)", count >= 2)
+        }
+    }
+
+    @Test
+    fun fitnessAnalytics_buildsSquat1600mAnd5kRunTrendsInChronologicalOrder() {
+        val d1 = LocalDate.of(2027, 1, 1).toEpochDay()
+        val d2 = LocalDate.of(2027, 1, 15).toEpochDay()
+        val d3 = LocalDate.of(2027, 2, 1).toEpochDay()
+
+        // Intentionally unsorted input
+        val measurements = listOf(
+            BodyMeasurementEntity(id = 3, dateEpochDay = d3, maxSquats = 65, run1600mSeconds = 405, run5kSeconds = 1560),
+            BodyMeasurementEntity(id = 1, dateEpochDay = d1, maxSquats = 40, run1600mSeconds = 450, run5kSeconds = 1740),
+            BodyMeasurementEntity(id = 2, dateEpochDay = d2, maxSquats = 52, run1600mSeconds = 420, run5kSeconds = 1650)
+        )
+
+        val fitness = AnalyticsEngine.computeFitnessAnalytics(measurements, emptyList())
+
+        assertEquals(listOf(40.0, 52.0, 65.0), fitness.squatPoints.map { it.value })
+        assertEquals(listOf(7.5, 7.0, 6.75), fitness.run1600mPoints.map { it.value })
+        assertEquals(listOf(29.0, 27.5, 26.0), fitness.run5kPoints.map { it.value })
+        assertEquals(65, fitness.latestSquats)
+        assertEquals(405, fitness.latestRun1600mSec)
+        assertEquals(1560, fitness.latestRun5kSec)
+    }
+
+    @Test
+    fun calendarInitialMonth_matchesCurrentClockMonth() {
+        val julyClock = Clock.fixed(Instant.parse("2026-07-15T10:00:00Z"), ZoneOffset.UTC)
+        assertEquals(YearMonth.of(2026, 7), currentCalendarMonth(julyClock))
+        assertEquals(LocalDate.of(2026, 7, 15), currentCalendarDate(julyClock))
+
+        val febClock = Clock.fixed(Instant.parse("2027-02-03T18:30:00Z"), ZoneOffset.UTC)
+        assertEquals(YearMonth.of(2027, 2), currentCalendarMonth(febClock))
+        assertEquals(LocalDate.of(2027, 2, 3), currentCalendarDate(febClock))
     }
 }

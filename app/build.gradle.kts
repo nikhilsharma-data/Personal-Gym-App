@@ -67,10 +67,29 @@ android {
     unitTests {
       isIncludeAndroidResources = true
       all {
-        val localRobolectricDir = file("/home/appuser/.m2/repository/org/robolectric/android-all-instrumented/16-robolectric-13921718-i7")
-        if (localRobolectricDir.isDirectory) {
+        val explicitDir = providers.gradleProperty("robolectric.dependency.dir").orNull
+          ?: System.getenv("ROBOLECTRIC_DEPENDENCY_DIR")
+        val discoveredDir = sequence {
+          explicitDir?.let { yield(file(it)) }
+          val m2Candidates = buildList {
+            System.getProperty("user.home")?.let { add(file("$it/.m2/repository/org/robolectric/android-all-instrumented")) }
+            file("/home").listFiles()?.filter { it.isDirectory }?.forEach { userDir ->
+              add(File(userDir, ".m2/repository/org/robolectric/android-all-instrumented"))
+            }
+          }
+          m2Candidates
+            .filter { it.isDirectory }
+            .flatMap { parent -> parent.listFiles()?.filter { it.isDirectory }.orEmpty() }
+            .sortedByDescending { it.name }
+            .forEach { versionDir ->
+              val hasJar = versionDir.listFiles()?.any { f -> f.isFile && f.name.endsWith(".jar") } == true
+              if (hasJar) yield(versionDir)
+            }
+        }.firstOrNull { it.isDirectory }
+
+        if (discoveredDir != null) {
           it.systemProperty("robolectric.offline", "true")
-          it.systemProperty("robolectric.dependency.dir", localRobolectricDir.absolutePath)
+          it.systemProperty("robolectric.dependency.dir", discoveredDir.absolutePath)
         }
       }
     }

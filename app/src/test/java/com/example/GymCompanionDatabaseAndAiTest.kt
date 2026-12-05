@@ -1,5 +1,6 @@
 package com.example
 
+import android.app.Application
 import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import androidx.room.Room
@@ -14,12 +15,22 @@ import org.json.JSONObject
 import com.example.data.GymRepository
 import com.example.data.local.*
 import com.example.data.model.CardioActivityType
+import com.example.data.model.ProgressionSignal
 import com.example.data.model.WorkoutStatus
 import com.example.domain.AnalyticsEngine
 import com.example.domain.DataBackupManager
 import com.example.domain.WeeklyVolumeAnalytics
+import com.example.ui.GymViewModel
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.test.setMain
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -1027,6 +1038,228 @@ class GymCompanionDatabaseAndAiTest {
             assertFalse(measurements.single().notes.contains("60 kg"))
         } finally {
             db.close()
+        }
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun viewModel_getProgressionRecommendation_usesInjectedClockAndIgnoresFutureReadiness() {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val db = createInMemoryDb()
+        val fixedClock = Clock.fixed(Instant.parse("2027-05-10T10:00:00Z"), ZoneOffset.UTC)
+        val today = LocalDate.of(2027, 5, 10)
+        Dispatchers.setMain(Dispatchers.Unconfined)
+        try {
+            runBlocking {
+                withTimeout(10_000L) {
+                    val dao = db.gymDao()
+                    val repo = GymRepository(dao)
+                    SeedData.seedIfEmpty(dao, clock = fixedClock)
+
+                    val blockId = dao.getTrainingBlocksOnce().first().id
+                    // Insert 2 consecutive qualifying completed sessions on Leg Press (top of 10-12 rep range @ 60 kg, RIR 2)
+                    listOf(today.minusDays(4), today.minusDays(1)).forEachIndexed { idx, sessionDate ->
+                        val sessionId = dao.insertSession(
+                            WorkoutSessionEntity(
+                                blockId = blockId,
+                                sessionNumber = 100 + idx,
+                                weekNumber = 1,
+                                templateCode = "A",
+                                title = "Full Body A #${idx + 1}",
+                                scheduledDateEpochDay = sessionDate.toEpochDay(),
+                                status = WorkoutStatus.COMPLETED.name
+                            )
+                        )
+                        val seId = dao.insertSessionExercise(
+                            SessionExerciseEntity(
+                                sessionId = sessionId,
+                                exerciseId = "leg_press",
+                                exerciseNameSnapshot = "Leg Press",
+                                equipmentUsed = "Leg Press Machine",
+                                orderIndex = 0,
+                                targetSets = 2,
+                                targetRepMin = 10,
+                                targetRepMax = 12,
+                                targetRirMin = 1,
+                                targetRirMax = 3,
+                                isCompleted = true
+                            )
+                        )
+                        dao.insertSet(
+                            WorkoutSetEntity(
+                                sessionExerciseId = seId,
+                                setNumber = 1,
+                                weightKg = 60.0,
+                                reps = 12,
+                                rir = 2,
+                                isCompleted = true
+                            )
+                        )
+                        dao.insertSet(
+                            WorkoutSetEntity(
+                                sessionExerciseId = seId,
+                                setNumber = 2,
+                                weightKg = 60.0,
+                                reps = 12,
+                                rir = 2,
+                                isCompleted = true
+                            )
+                        )
+                    }
+
+                    // Insert a FUTURE-DATED low-recovery readiness entry (tomorrow) AND a STALE entry (10 days ago)
+                    repo.saveReadiness(
+                        ReadinessCheckInEntity(
+                            dateEpochDay = today.plusDays(1).toEpochDay(),
+                            energyLevel = 1,
+                            sleepHours = 3.0,
+                            sleepQuality = 2,
+                            muscleSoreness = 9,
+                            stressLevel = 9,
+                            hasRedFlagSymptoms = true,
+                            notes = "Future-dated test entry"
+                        )
+                    )
+                    repo.saveReadiness(
+                        ReadinessCheckInEntity(
+                            dateEpochDay = today.minusDays(10).toEpochDay(),
+                            energyLevel = 2,
+                            sleepHours = 4.0,
+                            sleepQuality = 3,
+                            muscleSoreness = 8,
+                            stressLevel = 8,
+                            notes = "Stale readiness outside 7-day window"
+                        )
+                    )
+
+                    val viewModel = GymViewModel(
+                        application = app,
+                        clock = fixedClock,
+                        repository = repo
+                    )
+                    val collector = launch(Dispatchers.Unconfined) { viewModel.uiState.collect {} }
+                    try {
+                        viewModel.uiState.first {
+                            it.isReady &&
+                                it.completedSessions.size == 2 &&
+                                it.readinessCheckIns.size == 2
+                        }
+
+                        // Production GymViewModel.getProgressionRecommendation() must ignore both future and stale readiness
+                        val recIgnoringFuture = viewModel.getProgressionRecommendation("leg_press", "Leg Press Machine")
+                        assertEquals(
+                            "Future-dated and stale low-recovery readiness must NOT block progression in GymViewModel",
+                            ProgressionSignal.PROGRESS_LOAD,
+                            recIgnoringFuture.signal
+                        )
+                        assertTrue((recIgnoringFuture.suggestedNextWeightKg ?: 0.0) > 60.0)
+
+                        // Adding a CURRENT-DAY low-recovery readiness entry must immediately trigger FATIGUE_CAUTION
+                        repo.saveReadiness(
+                            ReadinessCheckInEntity(
+                                dateEpochDay = today.toEpochDay(),
+                                energyLevel = 3,
+                                sleepHours = 4.5,
+                                sleepQuality = 4,
+                                muscleSoreness = 8,
+                                stressLevel = 8,
+                                notes = "Current-day low recovery"
+                            )
+                        )
+                        viewModel.uiState.first { it.readinessCheckIns.size == 3 }
+
+                        val recWithCurrentFatigue = viewModel.getProgressionRecommendation("leg_press", "Leg Press Machine")
+                        assertEquals(
+                            "Current-day low-recovery readiness must trigger FATIGUE_CAUTION via GymViewModel",
+                            ProgressionSignal.FATIGUE_CAUTION,
+                            recWithCurrentFatigue.signal
+                        )
+                        assertEquals(60.0, recWithCurrentFatigue.suggestedNextWeightKg!!, 0.01)
+                    } finally {
+                        collector.cancel()
+                    }
+                }
+            }
+        } finally {
+            Dispatchers.resetMain()
+            db.close()
+        }
+    }
+
+    @Test
+    fun exportedRoomSchemas_v2AndV3ExistMatchMigrationsAndUpgradeNonDestructively() = runTest {
+        val schemaDir = listOf(
+            File("schemas/com.example.data.local.GymDatabase"),
+            File("app/schemas/com.example.data.local.GymDatabase")
+        ).firstOrNull { it.isDirectory }
+        assertNotNull("Exported Room schema directory must exist", schemaDir)
+
+        val v2File = File(schemaDir!!, "2.json")
+        val v3File = File(schemaDir, "3.json")
+        assertTrue("Exported Room v2 schema 2.json must exist", v2File.isFile)
+        assertTrue("Exported Room v3 schema 3.json must exist", v3File.isFile)
+
+        val v2Json = JSONObject(v2File.readText()).getJSONObject("database")
+        val v3Json = JSONObject(v3File.readText()).getJSONObject("database")
+        assertEquals(2, v2Json.getInt("version"))
+        assertEquals(3, v3Json.getInt("version"))
+
+        // Verify v3 adds cardioActivityType to workout_sets & body_measurements while v2 does not have it
+        val v2Text = v2File.readText()
+        val v3Text = v3File.readText()
+        assertFalse("v2 schema must not contain cardioActivityType", v2Text.contains("cardioActivityType"))
+        assertTrue("v3 schema must declare cardioActivityType", v3Text.contains("cardioActivityType"))
+
+        // Build a real SQLite v2 database directly from the exported 2.json DDL & indices, then migrate to v3 via Room
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val dbName = "exported_schema_v2_to_v3_${System.nanoTime()}.db"
+        val dbFile = context.getDatabasePath(dbName)
+        dbFile.parentFile?.mkdirs()
+        if (dbFile.exists()) dbFile.delete()
+
+        val sqlite = SQLiteDatabase.openOrCreateDatabase(dbFile, null)
+        val entities = v2Json.getJSONArray("entities")
+        for (i in 0 until entities.length()) {
+            val entity = entities.getJSONObject(i)
+            val tableName = entity.getString("tableName")
+            val createSql = entity.getString("createSql").replace("\${TABLE_NAME}", tableName)
+            sqlite.execSQL(createSql)
+            val indices = entity.optJSONArray("indices")
+            if (indices != null) {
+                for (j in 0 until indices.length()) {
+                    val idxSql = indices.getJSONObject(j).getString("createSql").replace("\${TABLE_NAME}", tableName)
+                    sqlite.execSQL(idxSql)
+                }
+            }
+        }
+        sqlite.execSQL("INSERT INTO `training_blocks` VALUES (1, 'Block 1', 'Foundation', 20800, 4, 3, 1, 'ACTIVE', 'Reason', 'ACSM')")
+        sqlite.execSQL("INSERT INTO `workout_sessions` VALUES (10, 1, 1, 1, 'A', 'Full Body A', 20800, 1000, 2000, 50, 'COMPLETED', 'Schema v2 history', 0, 2000)")
+        sqlite.execSQL("INSERT INTO `session_exercises` VALUES (100, 10, 'stationary_bike', 'Stationary Bike Conditioning', 'Stationary Bike', 0, 1, 12, 20, 1, 3, 60, 1, 0, '', NULL, NULL, '', 0, '')")
+        sqlite.execSQL("INSERT INTO `workout_sets` VALUES (1000, 100, 1, NULL, NULL, 900, 5.5, NULL, NULL, 1, 0, 'Bike history')")
+        sqlite.execSQL("INSERT INTO `body_measurements` VALUES (1, 20800, 70.0, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 2.5, 18.0, 'Legacy cardio')")
+        sqlite.version = 2
+        sqlite.close()
+
+        val migratedDb = Room.databaseBuilder(context, GymDatabase::class.java, dbName)
+            .addMigrations(*GymDatabase.ALL_MIGRATIONS)
+            .allowMainThreadQueries()
+            .build()
+        try {
+            val dao = migratedDb.gymDao()
+            val sessions = dao.getSessionsOnce()
+            assertEquals(1, sessions.size)
+            assertEquals("Schema v2 history", sessions.single().notes)
+
+            val bikeSet = dao.getSetsForSessionExercise(100).single()
+            assertEquals(CardioActivityType.CYCLING.name, bikeSet.cardioActivityType)
+            assertEquals(900, bikeSet.durationSeconds)
+
+            val meas = dao.getMeasurementsOnce().single()
+            assertEquals(CardioActivityType.OTHER.name, meas.cardioActivityType)
+            assertEquals(70.0, meas.weightKg!!, 0.001)
+        } finally {
+            migratedDb.close()
+            dbFile.delete()
         }
     }
 }

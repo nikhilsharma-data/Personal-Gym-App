@@ -21,6 +21,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
+import java.time.Clock
 import java.time.LocalDate
 
 sealed interface AiTaskState {
@@ -106,9 +107,11 @@ data class GymAppUiState(
             .sortedByDescending { it.session.scheduledDateEpochDay }
 }
 
-class GymViewModel(application: Application) : AndroidViewModel(application) {
-    private val db = GymDatabase.getInstance(application)
-    private val repository = GymRepository(db.gymDao())
+class GymViewModel @JvmOverloads constructor(
+    application: Application,
+    private val clock: Clock = Clock.systemDefaultZone(),
+    private val repository: GymRepository = GymRepository(GymDatabase.getInstance(application).gymDao())
+) : AndroidViewModel(application) {
     private val themePrefs = ThemePreferences(application)
     private val analyst = GeminiTrainingAnalyst()
 
@@ -344,7 +347,7 @@ class GymViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun createQuickSession(templateCode: String, date: LocalDate = LocalDate.now()) {
+    fun createQuickSession(templateCode: String, date: LocalDate = LocalDate.now(clock)) {
         viewModelScope.launch {
             val id = repository.createQuickCustomSession(templateCode, date)
             _activeSessionId.value = id
@@ -571,7 +574,7 @@ class GymViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun approveNextBlockProposal(proposal: ProposedNextBlock, startDate: LocalDate = LocalDate.now().plusDays(1)) {
+    fun approveNextBlockProposal(proposal: ProposedNextBlock, startDate: LocalDate = LocalDate.now(clock).plusDays(1)) {
         val validated = GeminiTrainingAnalyst.validateBlockProposal(proposal)
         validated.onFailure { err ->
             _snackbar.value = "Cannot save invalid block proposal: ${err.message}"
@@ -635,7 +638,8 @@ class GymViewModel(application: Application) : AndroidViewModel(application) {
             exerciseId = exerciseId,
             equipmentUsed = equipmentUsed,
             allSessions = uiState.value.sessionsWithDetails,
-            recentReadiness = uiState.value.readinessCheckIns
+            recentReadiness = uiState.value.readinessCheckIns,
+            asOfEpochDay = LocalDate.now(clock).toEpochDay()
         )
     }
 

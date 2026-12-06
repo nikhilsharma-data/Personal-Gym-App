@@ -13,7 +13,7 @@ concurrency:
 
 jobs:
   build-test-lint:
-    name: Build Debug, Test JVM/Robolectric & Lint Vital Release
+    name: Build Debug/Release, Test JVM/Robolectric & Full Android Lint
     runs-on: ubuntu-latest
     timeout-minutes: 30
 
@@ -67,11 +67,14 @@ jobs:
       - name: Assemble Debug APK
         run: ./gradlew :app:assembleDebug --stacktrace
 
-      - name: Run JVM and Robolectric Unit Tests
+      - name: Compile Release Kotlin (verifies Play Integrity release variant)
+        run: ./gradlew :app:compileReleaseKotlin --stacktrace
+
+      - name: Run JVM, Robolectric & Room Migration Unit Tests
         run: ./gradlew :app:testDebugUnitTest --stacktrace
 
-      - name: Run Release Lint Vital (no release keystore required)
-        run: ./gradlew :app:lintVitalRelease --stacktrace
+      - name: Run Complete Android Lint (Debug + Release Vital)
+        run: ./gradlew :app:lintDebug :app:lintVitalRelease --stacktrace
 
       - name: Upload test and lint reports
         if: always()
@@ -82,4 +85,5 @@ jobs:
           path: |
             app/build/reports/tests/testDebugUnitTest/
             app/build/test-results/testDebugUnitTest/
+            app/build/reports/lint-results-debug.*
             app/build/reports/lint-results-release.*

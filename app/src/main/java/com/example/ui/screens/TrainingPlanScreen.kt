@@ -22,6 +22,7 @@ import com.example.domain.SessionWithDetails
 import com.example.ui.AiTaskState
 import com.example.ui.GymAppUiState
 import com.example.ui.GymViewModel
+import com.example.ui.components.AiConsentAndDisclosureDialog
 import com.example.ui.components.EvidencePill
 import com.example.ui.components.SectionHeader
 import com.example.ui.components.SegmentedPillTabs
@@ -173,33 +174,46 @@ fun TrainingPlanScreen(
                             verticalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
                             SectionHeader(
-                                title = "Adaptive Next Training Block",
-                                subtitle = "Analyze your completed workouts, recovery & equipment to propose the next 4-week block. Nothing changes without your approval."
+                                title = "Next 4-Week Training Block",
+                                subtitle = "Use Offline Personalized Engine to build from your real local logs, RIR, equipment & restrictions. Optional AI Generic Template never transmits personal data."
                             )
 
+                            val aiAvailable = state.isAiConfigured && state.cloudAiEnabled
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                                 Button(
+                                    onClick = { viewModel.requestNextBlockProposal(useOfflineDeterministic = true) },
+                                    modifier = Modifier.weight(1f).heightIn(min = 48.dp).testTag("propose_next_block_offline")
+                                ) {
+                                    Text("Offline Personalized")
+                                }
+                                OutlinedButton(
                                     onClick = { showAiBlockPrivacyDialog = true },
-                                    enabled = state.isAiConfigured && state.nextBlockState !is AiTaskState.Loading,
+                                    enabled = aiAvailable && state.nextBlockState !is AiTaskState.Loading,
                                     modifier = Modifier.weight(1f).heightIn(min = 48.dp).testTag("propose_next_block_ai")
                                 ) {
                                     if (state.nextBlockState is AiTaskState.Loading) {
                                         CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
                                     } else {
-                                        Text(if (state.isAiConfigured) "AI Propose" else "AI Unavailable")
+                                        Text(
+                                            when {
+                                                !state.cloudAiEnabled -> "AI Disabled"
+                                                !state.isAiConfigured -> "AI Unavailable"
+                                                else -> "AI Generic Template"
+                                            }
+                                        )
                                     }
-                                }
-                                OutlinedButton(
-                                    onClick = { viewModel.requestNextBlockProposal(useOfflineDeterministic = true) },
-                                    modifier = Modifier.weight(1f).heightIn(min = 48.dp).testTag("propose_next_block_offline")
-                                ) {
-                                    Text("Offline Engine")
                                 }
                             }
 
-                            if (!state.isAiConfigured && state.nextBlockState !is AiTaskState.Error) {
+                            if (!state.cloudAiEnabled && state.nextBlockState !is AiTaskState.Error) {
                                 Text(
-                                    text = "Cloud AI proposals require Firebase configuration. Use Offline Engine anytime — all deterministic rules work locally.",
+                                    text = "Cloud AI is disabled in Settings. Offline Personalized Engine uses your local Room logs and restrictions directly.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            } else if (!state.isAiConfigured && state.nextBlockState !is AiTaskState.Error) {
+                                Text(
+                                    text = "Cloud AI templates require Firebase configuration. Use Offline Personalized Engine anytime — all deterministic rules work locally.",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -215,10 +229,13 @@ fun TrainingPlanScreen(
 
                             state.proposedNextBlock?.let { prop ->
                                 HorizontalDivider()
-                                EvidencePill(prop.evidenceBasis)
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    EvidencePill(prop.evidenceBasis)
+                                    EvidencePill(if (prop.isGenericTemplate) "Generic AI Template" else "Local Personalized")
+                                }
                                 Text(prop.blockName, style = MaterialTheme.typography.titleMedium)
                                 Text(prop.description, style = MaterialTheme.typography.bodySmall)
-                                Text("Why proposed: ${prop.rationale}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                Text("Rationale: ${prop.rationale}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                 Text(
                                     "Plan: ${prop.recommendedSetsPrimary} sets primary compounds • ${prop.recommendedSetsAccessory} sets accessories • ${prop.cardioStartMinutes} min starting cardio",
                                     style = MaterialTheme.typography.labelMedium,
@@ -403,32 +420,25 @@ fun TrainingPlanScreen(
     }
 
     if (showAiBlockPrivacyDialog) {
-        AlertDialog(
-            onDismissRequest = { showAiBlockPrivacyDialog = false },
-            icon = { Icon(Icons.Default.PrivacyTip, contentDescription = null) },
-            title = { Text("Propose Next Block with Gemini?") },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(viewModel.getAiPrivacyDisclosure(), style = MaterialTheme.typography.bodySmall)
-                    Text(
-                        text = "Your training plan will NOT change automatically. You will review, approve, or reject the proposed 4-week block.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
+        AiConsentAndDisclosureDialog(
+            title = "Generate Generic Block Template?",
+            disclosureText = viewModel.getAiPrivacyDisclosure() +
+                "\n\n• Note: Your training plan will NOT change automatically. You review, approve, or reject any template, and your local equipment and injury restrictions are applied on-device if approved.",
+            confirmLabel = "Generate Template",
+            confirmTestTag = "confirm_ai_next_block",
+            consentAlreadyAccepted = state.aiConsentAccepted,
+            onConfirm = {
+                showAiBlockPrivacyDialog = false
+                viewModel.requestNextBlockProposal(
+                    useOfflineDeterministic = false,
+                    consentConfirmedNow = true
+                )
             },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        showAiBlockPrivacyDialog = false
-                        viewModel.requestNextBlockProposal(useOfflineDeterministic = false)
-                    },
-                    modifier = Modifier.testTag("confirm_ai_next_block")
-                ) { Text("Generate Proposal") }
+            onDisableCloudAi = {
+                showAiBlockPrivacyDialog = false
+                viewModel.setCloudAiEnabled(false)
             },
-            dismissButton = {
-                TextButton(onClick = { showAiBlockPrivacyDialog = false }) { Text("Cancel") }
-            }
+            onDismiss = { showAiBlockPrivacyDialog = false }
         )
     }
 }

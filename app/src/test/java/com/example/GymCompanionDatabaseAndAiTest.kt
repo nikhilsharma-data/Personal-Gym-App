@@ -1320,7 +1320,8 @@ class GymCompanionDatabaseAndAiTest {
             readinessCount = 2,
             unavailableEquipmentCount = 1,
             hasLimitations = true,
-            measurementsCount = 1
+            measurementsCount = 1,
+            freeTierPrivacyMode = false
         )
         assertTrue(disclosure.contains("no name, email, or account identifiers", ignoreCase = true))
         assertTrue(disclosure.contains("1 recent measurement/benchmark entry", ignoreCase = true))
@@ -1345,6 +1346,318 @@ class GymCompanionDatabaseAndAiTest {
             assertEquals(testToken, prefs.getString("com.google.firebase.appcheck.debug.DEBUG_SECRET", null))
             // Clean up synthetic test secret so it never lingers
             prefs.edit().remove("com.google.firebase.appcheck.debug.DEBUG_SECRET").commit()
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Free-Tier Privacy Mode, General Fitness Q&A, Disclosure & Consent Gating
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun freeTierPrivacyMode_neverTransmitsPersonalWorkoutHealthInjuryMeasurementOrBenchmarkData() = runTest {
+        val capturedPrompts = mutableListOf<String>()
+        val recordingExecutor = AiTextExecutor { task, _, prompt ->
+            capturedPrompts += prompt
+            when (task) {
+                AiTaskType.RECOMMENDATIONS -> """
+                    {
+                      "recommendations": [
+                        {
+                          "category": "PROGRESSION",
+                          "title": "Double Progression Basics",
+                          "observed": "General principle",
+                          "supportingData": "General sports science",
+                          "recommendation": "Add reps within the target range before adding load.",
+                          "reasoning": "Structured overload supports steady adaptation.",
+                          "evidenceBasis": "Scientific Research",
+                          "citation": "ACSM 2026 Overview (PMID: 41843416)"
+                        }
+                      ]
+                    }
+                """.trimIndent()
+                AiTaskType.NEXT_BLOCK -> """
+                    {
+                      "blockName": "Generic 4-Week Full-Body Educational Template",
+                      "description": "Generic educational 4-week full-body resistance and conditioning template.",
+                      "rationale": "General sports-science volume distribution; personalized adjustments run locally.",
+                      "evidenceBasis": "Scientific Research",
+                      "citation": "ACSM 2026 Overview (PMID: 41843416)",
+                      "recommendedSetsPrimary": 3,
+                      "recommendedSetsAccessory": 2,
+                      "cardioStartMinutes": 15,
+                      "coachingNotes": "Keep 1-3 RIR and apply local progression rules."
+                    }
+                """.trimIndent()
+                AiTaskType.GENERAL_QA -> """
+                    {
+                      "title": "Understanding Double Progression",
+                      "answer": "Double progression increases repetitions first within a target range, then increases load modestly.",
+                      "keyTakeaways": ["Stay at 1-3 RIR", "Prioritize clean form"],
+                      "evidenceBasis": "Scientific Research",
+                      "citation": "ACSM 2026 Overview (PMID: 41843416)"
+                    }
+                """.trimIndent()
+            }
+        }
+
+        val analyst = GeminiTrainingAnalyst(executor = recordingExecutor)
+        val sensitiveProfile = UserProfileEntity(
+            age = 34,
+            heightCm = 176.0,
+            currentWeightKg = 68.5,
+            benchmarkRun1600mSec = 412,
+            benchmarkRun5kSec = 1580,
+            benchmarkPushUps = 37,
+            benchmarkPullUps = 11,
+            benchmarkBodyweightSquats = 72,
+            benchmarkPlankSec = 115,
+            currentInjuries = "Left meniscus tear",
+            painTriggers = "Deep knee flexion",
+            exercisesToAvoid = "Barbell Back Squat",
+            medicalRestrictions = "Post-op orthopedic limit"
+        )
+        val sensitiveSession = com.example.domain.SessionWithDetails(
+            session = WorkoutSessionEntity(
+                id = 55,
+                blockId = 1,
+                sessionNumber = 4,
+                weekNumber = 2,
+                templateCode = "A",
+                title = "Private Session Alpha",
+                scheduledDateEpochDay = LocalDate.of(2026, 12, 3).toEpochDay(),
+                durationMinutes = 58,
+                status = WorkoutStatus.COMPLETED.name,
+                notes = "Felt sharp knee pain on set 2"
+            ),
+            exercises = listOf(
+                com.example.domain.ExerciseWithSets(
+                    sessionExercise = SessionExerciseEntity(
+                        id = 550,
+                        sessionId = 55,
+                        exerciseId = "leg_press",
+                        exerciseNameSnapshot = "Leg Press",
+                        equipmentUsed = "Unique Gym Machine X9",
+                        orderIndex = 0,
+                        targetSets = 2,
+                        painOrDiscomfort = "Sharp patellar discomfort",
+                        painSeverity = 2
+                    ),
+                    sets = listOf(
+                        WorkoutSetEntity(
+                            id = 5500,
+                            sessionExerciseId = 550,
+                            setNumber = 1,
+                            weightKg = 87.5,
+                            reps = 13,
+                            rir = 2,
+                            isCompleted = true
+                        )
+                    ),
+                    libraryExercise = SeedExercises.all.first { it.id == "leg_press" }
+                )
+            )
+        )
+        val sensitiveReadiness = listOf(
+            ReadinessCheckInEntity(
+                id = 9,
+                dateEpochDay = LocalDate.of(2026, 12, 3).toEpochDay(),
+                energyLevel = 4,
+                sleepHours = 5.2,
+                sleepQuality = 3,
+                muscleSoreness = 8,
+                stressLevel = 9,
+                painOrDiscomfort = "Lower back tightness",
+                notes = "Exhausted from travel"
+            )
+        )
+        val sensitiveMeasurements = listOf(
+            BodyMeasurementEntity(
+                id = 7,
+                dateEpochDay = LocalDate.of(2026, 12, 2).toEpochDay(),
+                weightKg = 68.5,
+                waistCm = 79.2,
+                run1600mSeconds = 412,
+                run5kSeconds = 1580,
+                maxPushUps = 37,
+                maxPullUps = 11,
+                maxSquats = 72,
+                plankSeconds = 115,
+                notes = "Morning fasted check"
+            )
+        )
+        val customPrivateEvidence = SeedData.defaultEvidenceSources + EvidenceSourceEntity(
+            id = 999,
+            title = "My Private Physio Note 2026",
+            authorsOrOrg = "Dr. Secret Clinic",
+            year = 2026,
+            studyType = "Private Note",
+            evidenceLevel = "PRACTICAL_HEURISTIC",
+            url = "",
+            keyFindings = "Avoid heavy loads",
+            practicalApplication = "Rehab only",
+            limitations = "Personal",
+            isDefault = false
+        )
+
+        // Default freeTierPrivacyMode is true
+        assertTrue(GeminiTrainingAnalyst.FREE_TIER_PRIVACY_MODE_DEFAULT)
+
+        val recRes = analyst.analyzeTrainingAndRecommend(
+            profile = sensitiveProfile,
+            sessions = listOf(sensitiveSession),
+            volume = WeeklyVolumeAnalytics("Week 2", emptyList(), 4, 6, "4:6", emptyMap(), emptyList()),
+            readiness = sensitiveReadiness,
+            equipment = listOf(EquipmentItemEntity("leg_press", "Unique Gym Machine X9", "Machine", isAvailable = false)),
+            evidenceSources = customPrivateEvidence,
+            measurements = sensitiveMeasurements
+        )
+        assertTrue(recRes.isSuccess)
+        assertTrue(recRes.getOrThrow().first().supportingData.contains("on-device", ignoreCase = true))
+
+        val blockRes = analyst.proposeNextTrainingBlock(
+            profile = sensitiveProfile,
+            currentBlock = TrainingBlockEntity(id = 1, name = "Secret Personal Block", description = "Desc", startDateEpochDay = 20800),
+            sessions = listOf(sensitiveSession),
+            volume = WeeklyVolumeAnalytics("Week 2", emptyList(), 4, 6, "4:6", emptyMap(), emptyList()),
+            readiness = sensitiveReadiness,
+            equipment = listOf(EquipmentItemEntity("leg_press", "Unique Gym Machine X9", "Machine", isAvailable = false)),
+            evidenceSources = customPrivateEvidence,
+            measurements = sensitiveMeasurements
+        )
+        assertTrue(blockRes.isSuccess)
+        assertTrue("Block proposal from free-tier Gemini must be marked as generic template", blockRes.getOrThrow().isGenericTemplate)
+
+        val qaRes = analyst.askGeneralFitnessQuestion(
+            question = "How does double progression work?",
+            evidenceSources = customPrivateEvidence
+        )
+        assertTrue(qaRes.isSuccess)
+        assertEquals(3, capturedPrompts.size)
+
+        val forbiddenPersonalTokens = listOf(
+            "68.5", "79.2", "87.5", "5.2", "412", "1580", "115",
+            "meniscus", "knee flexion", "Barbell Back Squat", "orthopedic",
+            "Private Session Alpha", "2026-12-03", "2026-12-02", "sharp knee pain",
+            "patellar", "Lower back tightness", "Exhausted from travel",
+            "Unique Gym Machine X9", "Secret Personal Block", "Dr. Secret Clinic",
+            "My Private Physio Note"
+        )
+        for (prompt in capturedPrompts) {
+            assertTrue(prompt.contains("FREE-TIER PRIVACY MODE"))
+            for (forbidden in forbiddenPersonalTokens) {
+                assertFalse(
+                    "Free-tier prompt leaked personal token '$forbidden'",
+                    prompt.contains(forbidden, ignoreCase = true)
+                )
+            }
+        }
+    }
+
+    @Test
+    fun freeTierPrivacyMode_generalQaParsesStructuredJsonVerifiesCitationsAndFailsOverOn429() = runTest {
+        val calls = mutableListOf<Pair<AiTaskType, Boolean>>()
+        val analyst = GeminiTrainingAnalyst(
+            executor = AiTextExecutor { task, useFallback, _ ->
+                calls += (task to useFallback)
+                if (!useFallback) {
+                    throw TransientAiServiceException("HTTP 429 RESOURCE_EXHAUSTED quota exceeded")
+                }
+                """
+                {
+                  "title": "General Recovery Principles",
+                  "answer": "Spacing full-body sessions by 48 hours supports general neuromuscular recovery.",
+                  "keyTakeaways": ["Aim for consistent sleep", "Use 1-3 RIR on working sets"],
+                  "evidenceBasis": "Scientific Research",
+                  "citation": "Fabricated Study 2025 (PMID: 88888888)"
+                }
+                """.trimIndent()
+            }
+        )
+
+        val res = analyst.askGeneralFitnessQuestion(
+            question = "How should rest days be spaced in full-body training?",
+            evidenceSources = SeedData.defaultEvidenceSources
+        )
+        assertTrue(res.isSuccess)
+        assertEquals(listOf(AiTaskType.GENERAL_QA to false, AiTaskType.GENERAL_QA to true), calls)
+        val ans = res.getOrThrow()
+        assertEquals("Practical Heuristic", ans.evidenceBasis)
+        assertEquals(GeminiTrainingAnalyst.UNVERIFIED_CITATION_FALLBACK, ans.citation)
+        assertTrue(ans.educationalDisclaimer.contains("not medical advice", ignoreCase = true))
+    }
+
+    @Test
+    fun freeTierDisclosure_explainsSentDataGoogleTermsHumanReviewLocalStorageAndOfflineEngine() {
+        val disclosure = GeminiTrainingAnalyst().buildFreeTierDataDisclosureSummary()
+        assertTrue(disclosure.contains("general fitness topic or question", ignoreCase = true))
+        assertTrue(disclosure.contains("improve Google products", ignoreCase = true))
+        assertTrue(disclosure.contains("human reviewers", ignoreCase = true))
+        assertTrue(disclosure.contains("ON-DEVICE", ignoreCase = true))
+        assertTrue(disclosure.contains("offline", ignoreCase = true))
+        assertTrue(disclosure.contains("never medical advice", ignoreCase = true))
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun cloudAiDisabledAndConsentGate_blocksRemoteCallsWhileKeepingOfflineEngineActive() = runBlocking {
+        Dispatchers.setMain(Dispatchers.Unconfined)
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val db = createInMemoryDb()
+        var remoteCalls = 0
+        val spyAnalyst = GeminiTrainingAnalyst(
+            executor = AiTextExecutor { _, _, _ ->
+                remoteCalls += 1
+                "{}"
+            }
+        )
+        try {
+            val vm = GymViewModel(
+                application = app,
+                clock = Clock.fixed(Instant.parse("2026-12-05T12:00:00Z"), ZoneOffset.UTC),
+                repository = GymRepository(db.gymDao()),
+                analyst = spyAnalyst
+            )
+            val collector = launch { vm.uiState.collect {} }
+            try {
+                withTimeout(5_000L) { vm.uiState.first { it.isReady } }
+
+                // 1. Without explicit consent, remote calls must be blocked
+                vm.revokeAiConsent()
+                delay(100L)
+                vm.runAiCoachingAnalysis(consentConfirmedNow = false)
+                vm.askGeneralFitnessQuestion("What is RIR?", consentConfirmedNow = false)
+                vm.requestNextBlockProposal(useOfflineDeterministic = false, consentConfirmedNow = false)
+                delay(100L)
+                assertEquals("Remote calls must not fire without consent", 0, remoteCalls)
+
+                // 2. When Cloud AI is disabled, even consentConfirmedNow=true must NOT make remote calls
+                vm.setCloudAiEnabled(false)
+                delay(100L)
+                vm.runAiCoachingAnalysis(consentConfirmedNow = true)
+                vm.askGeneralFitnessQuestion("What is RIR?", consentConfirmedNow = true)
+                vm.requestNextBlockProposal(useOfflineDeterministic = false, consentConfirmedNow = true)
+                delay(100L)
+                assertEquals("Remote calls must never fire when Cloud AI is disabled", 0, remoteCalls)
+
+                // 3. Offline personalized engine and local progression remain 100% functional!
+                vm.requestNextBlockProposal(useOfflineDeterministic = true)
+                delay(100L)
+                val proposed = vm.uiState.value.proposedNextBlock
+                assertNotNull("Offline personalized block must still work when Cloud AI is disabled", proposed)
+                assertFalse("Offline block must be marked personalized, not generic template", proposed!!.isGenericTemplate)
+
+                val prog = vm.getProgressionRecommendation("leg_press", "Leg Press Machine")
+                assertNotNull(prog)
+
+                // Restore default enabled state for subsequent tests sharing DataStore
+                vm.setCloudAiEnabled(true)
+                delay(100L)
+            } finally {
+                collector.cancel()
+            }
+        } finally {
+            db.close()
+            Dispatchers.resetMain()
         }
     }
 }

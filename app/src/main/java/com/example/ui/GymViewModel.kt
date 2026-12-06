@@ -9,6 +9,7 @@ import android.os.VibratorManager
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.ai.GeminiTrainingAnalyst
+import com.example.ai.GeneralFitnessAnswer
 import com.example.ai.ProposedNextBlock
 import com.example.ai.isFirebaseConfigured
 import com.example.data.GymRepository
@@ -79,7 +80,12 @@ data class GymAppUiState(
     val activeSessionId: Long? = null,
     val restTimer: RestTimerState = RestTimerState(),
     val isAiConfigured: Boolean = false,
+    val cloudAiEnabled: Boolean = true,
+    val aiConsentAccepted: Boolean = false,
+    val freeTierPrivacyMode: Boolean = true,
     val aiAnalysisState: AiTaskState = AiTaskState.Idle,
+    val generalQaState: AiTaskState = AiTaskState.Idle,
+    val generalQaAnswer: GeneralFitnessAnswer? = null,
     val proposedNextBlock: ProposedNextBlock? = null,
     val nextBlockState: AiTaskState = AiTaskState.Idle,
     val snackbarMessage: String? = null
@@ -110,15 +116,17 @@ data class GymAppUiState(
 class GymViewModel @JvmOverloads constructor(
     application: Application,
     private val clock: Clock = Clock.systemDefaultZone(),
-    private val repository: GymRepository = GymRepository(GymDatabase.getInstance(application).gymDao())
+    private val repository: GymRepository = GymRepository(GymDatabase.getInstance(application).gymDao()),
+    private val analyst: GeminiTrainingAnalyst = GeminiTrainingAnalyst()
 ) : AndroidViewModel(application) {
     private val themePrefs = ThemePreferences(application)
-    private val analyst = GeminiTrainingAnalyst()
 
     private val _activeSessionId = MutableStateFlow<Long?>(null)
     private val _selectedVolumeWeek = MutableStateFlow<Int?>(null)
     private val _restTimer = MutableStateFlow(RestTimerState())
     private val _aiAnalysisState = MutableStateFlow<AiTaskState>(AiTaskState.Idle)
+    private val _generalQaState = MutableStateFlow<AiTaskState>(AiTaskState.Idle)
+    private val _generalQaAnswer = MutableStateFlow<GeneralFitnessAnswer?>(null)
     private val _nextBlockState = MutableStateFlow<AiTaskState>(AiTaskState.Idle)
     private val _proposedNextBlock = MutableStateFlow<ProposedNextBlock?>(null)
     private val _snackbar = MutableStateFlow<String?>(null)
@@ -164,6 +172,14 @@ class GymViewModel @JvmOverloads constructor(
         MetaBundle(recs, theme, activeId, timer, seeded)
     }
 
+    private val aiQaAndPrefsFlow = combine(
+        themePrefs.aiPrivacyPreferences,
+        _generalQaState,
+        _generalQaAnswer
+    ) { prefs, qaState, qaAnswer ->
+        AiPrefsAndQaBundle(prefs, qaState, qaAnswer)
+    }
+
     private val aiFlow = combine(
         _aiAnalysisState,
         _nextBlockState,
@@ -178,8 +194,9 @@ class GymViewModel @JvmOverloads constructor(
         coreDataFlow,
         detailDataFlow,
         metaDataFlow,
-        aiFlow
-    ) { core, detail, meta, ai ->
+        aiFlow,
+        aiQaAndPrefsFlow
+    ) { core, detail, meta, ai, aiPrefs ->
         val exMap = core.exercises.associateBy { it.id }
         val fullSessions = AnalyticsEngine.buildSessionDetails(
             sessions = core.sessions,
@@ -233,7 +250,12 @@ class GymViewModel @JvmOverloads constructor(
             activeSessionId = meta.activeSessionId,
             restTimer = meta.restTimer,
             isAiConfigured = firebaseConfigured,
+            cloudAiEnabled = aiPrefs.prefs.cloudAiEnabled,
+            aiConsentAccepted = aiPrefs.prefs.aiConsentAccepted,
+            freeTierPrivacyMode = aiPrefs.prefs.freeTierPrivacyMode,
             aiAnalysisState = ai.aiAnalysisState,
+            generalQaState = aiPrefs.qaState,
+            generalQaAnswer = aiPrefs.qaAnswer,
             proposedNextBlock = ai.proposedNextBlock,
             nextBlockState = ai.nextBlockState,
             snackbarMessage = ai.snackbarMessage
@@ -478,32 +500,70 @@ class GymViewModel @JvmOverloads constructor(
         }
     }
 
-    // AI Coaching & Next-Block Proposal
-    fun getAiPrivacyDisclosure(): String {
-        val st = uiState.value
-        val hasLim = st.profile.currentInjuries.isNotBlank() ||
-            st.profile.painTriggers.isNotBlank() ||
-            st.profile.exercisesToAvoid.isNotBlank() ||
-            st.profile.medicalRestrictions.isNotBlank()
-        return analyst.buildDataDisclosureSummary(
-            completedCount = st.completedSessions.size,
-            readinessCount = st.readinessCheckIns.size,
-            unavailableEquipmentCount = st.equipment.count { !it.isAvailable },
-            hasLimitations = hasLim,
-            measurementsCount = st.measurements.size
-        )
+    // Cloud AI Privacy Controls, Consent & General Fitness Education (Free-Tier Privacy Mode)
+    fun setCloudAiEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            themePrefs.setCloudAiEnabled(enabled)
+            if (!enabled) {
+                _aiAnalysisState.value = AiTaskState.Idle
+                _generalQaState.value = AiTaskState.Idle
+                _nextBlockState.value = AiTaskState.Idle
+                _snackbar.value = "Cloud AI disabled. All offline personalized progression and tracking remain active."
+            } else {
+                _snackbar.value = "Cloud AI enabled in Free-Tier Privacy Mode (no personal logs transmitted)."
+            }
+        }
     }
 
-    fun runAiCoachingAnalysis() {
+    fun acceptAiConsent() {
+        viewModelScope.launch {
+            themePrefs.setAiConsentAccepted(true)
+        }
+    }
+
+    fun revokeAiConsent() {
+        viewModelScope.launch {
+            themePrefs.setAiConsentAccepted(false)
+            _snackbar.value = "AI consent cleared. You will be asked before any future Gemini request."
+        }
+    }
+
+    fun getAiPrivacyDisclosure(): String {
+        return analyst.buildFreeTierDataDisclosureSummary()
+    }
+
+    private fun checkRemoteAiAllowed(
+        consentConfirmedNow: Boolean,
+        onBlocked: (String) -> Unit
+    ): Boolean {
+        val st = uiState.value
+        if (!st.cloudAiEnabled) {
+            onBlocked("Cloud AI is disabled in Settings. Offline logging, personalized progression, and analytics remain fully active.")
+            return false
+        }
+        if (!st.aiConsentAccepted && !consentConfirmedNow) {
+            onBlocked("Please review and accept the Free-Tier Privacy disclosure before making a remote Gemini request.")
+            return false
+        }
         if (!firebaseConfigured && !isFirebaseConfigured(getApplication())) {
-            _aiAnalysisState.value = AiTaskState.Error(
-                "Cloud AI is unavailable because Firebase is not configured for this build. Offline logging, progression, and analytics remain fully available."
-            )
+            onBlocked("Cloud AI is unavailable because Firebase is not configured for this build. Offline logging, personalized progression, and analytics remain fully active.")
+            return false
+        }
+        return true
+    }
+
+    fun runAiCoachingAnalysis(consentConfirmedNow: Boolean = false) {
+        if (!checkRemoteAiAllowed(consentConfirmedNow) { msg -> _aiAnalysisState.value = AiTaskState.Error(msg) }) {
             return
         }
         val st = uiState.value
         viewModelScope.launch {
+            if (consentConfirmedNow && !st.aiConsentAccepted) {
+                themePrefs.setAiConsentAccepted(true)
+            }
             _aiAnalysisState.value = AiTaskState.Loading
+            // Strictly enforce FREE_TIER_PRIVACY_MODE so zero personal logs, weights, measurements,
+            // readiness, injuries, or benchmarks are transmitted on unpaid tiers.
             val result = analyst.analyzeTrainingAndRecommend(
                 profile = st.profile,
                 sessions = st.sessionsWithDetails,
@@ -511,19 +571,51 @@ class GymViewModel @JvmOverloads constructor(
                 readiness = st.readinessCheckIns,
                 equipment = st.equipment,
                 evidenceSources = st.evidenceSources,
-                measurements = st.measurements
+                measurements = st.measurements,
+                freeTierPrivacyMode = true
             )
             result.onSuccess { recs ->
                 repository.saveRecommendations(recs)
-                _aiAnalysisState.value = AiTaskState.Success("Generated ${recs.size} evidence-based recommendations.")
-                _snackbar.value = "AI Analyst updated your coaching recommendations."
+                _aiAnalysisState.value = AiTaskState.Success("Generated ${recs.size} general evidence-based fitness guides.")
+                _snackbar.value = "General fitness guides updated (Free-Tier Privacy Mode)."
             }.onFailure { err ->
-                _aiAnalysisState.value = AiTaskState.Error(err.message ?: "AI analysis unavailable.")
+                _aiAnalysisState.value = AiTaskState.Error(err.message ?: "General fitness guide unavailable right now.")
             }
         }
     }
 
-    fun requestNextBlockProposal(useOfflineDeterministic: Boolean = false) {
+    fun askGeneralFitnessQuestion(question: String, consentConfirmedNow: Boolean = false) {
+        val trimmed = question.trim()
+        if (trimmed.length < 3) {
+            _generalQaState.value = AiTaskState.Error("Enter a general fitness topic or question (at least 3 characters).")
+            return
+        }
+        if (!checkRemoteAiAllowed(consentConfirmedNow) { msg -> _generalQaState.value = AiTaskState.Error(msg) }) {
+            return
+        }
+        val st = uiState.value
+        viewModelScope.launch {
+            if (consentConfirmedNow && !st.aiConsentAccepted) {
+                themePrefs.setAiConsentAccepted(true)
+            }
+            _generalQaState.value = AiTaskState.Loading
+            val result = analyst.askGeneralFitnessQuestion(
+                question = trimmed,
+                evidenceSources = st.evidenceSources
+            )
+            result.onSuccess { ans ->
+                _generalQaAnswer.value = ans
+                _generalQaState.value = AiTaskState.Success("General educational answer ready.")
+            }.onFailure { err ->
+                _generalQaState.value = AiTaskState.Error(err.message ?: "Unable to fetch educational answer right now.")
+            }
+        }
+    }
+
+    fun requestNextBlockProposal(
+        useOfflineDeterministic: Boolean = false,
+        consentConfirmedNow: Boolean = false
+    ) {
         val st = uiState.value
         if (useOfflineDeterministic) {
             val completedCount = st.completedSessions.size
@@ -535,29 +627,31 @@ class GymViewModel @JvmOverloads constructor(
                 .takeIf { it.isNotEmpty() }?.average()
             val primarySets = if (completedCount >= 6 && (avgRir == null || avgRir >= 1.5)) 3 else 2
             _proposedNextBlock.value = ProposedNextBlock(
-                blockName = "Block $nextNum — Structured Full Body Progression (4 Weeks)",
-                description = "Next 4-week, 12-session full-body block built from your $completedCount completed sessions, current equipment inventory, and safety profile.",
+                blockName = "Block $nextNum — Personalized Local Full Body Progression (4 Weeks)",
+                description = "Next 4-week, 12-session full-body block built locally on-device from your $completedCount completed sessions, current equipment inventory, and safety profile.",
                 rationale = "Based on $completedCount completed workouts (average RIR: ${avgRir?.let { String.format("%.1f", it) } ?: "not yet logged"}), maintaining core Full Body A/B/C movement patterns with $primarySets working sets on primary lifts ensures measurable progression without random exercise rotation.",
                 evidenceBasis = "Scientific Research",
                 citation = "ACSM 2026 Overview of Reviews (PMID: 41843416); Currier et al. 2023 BJSM (PMID: 37414459)",
                 recommendedSetsPrimary = primarySets,
                 recommendedSetsAccessory = 2,
                 cardioStartMinutes = 15,
-                coachingNotes = "Apply double progression within target rep ranges (1–3 RIR). Increase load only after achieving upper rep targets cleanly."
+                coachingNotes = "Apply double progression within target rep ranges (1–3 RIR). Increase load only after achieving upper rep targets cleanly.",
+                isGenericTemplate = false
             )
-            _nextBlockState.value = AiTaskState.Success("Offline deterministic block proposal ready for your review.")
+            _nextBlockState.value = AiTaskState.Success("Personalized offline block proposal ready for your review.")
             return
         }
 
-        if (!firebaseConfigured && !isFirebaseConfigured(getApplication())) {
-            _nextBlockState.value = AiTaskState.Error(
-                "Cloud AI is unavailable because Firebase is not configured for this build. Use Offline Engine to build your next block locally."
-            )
+        if (!checkRemoteAiAllowed(consentConfirmedNow) { msg -> _nextBlockState.value = AiTaskState.Error(msg) }) {
             return
         }
 
         viewModelScope.launch {
+            if (consentConfirmedNow && !st.aiConsentAccepted) {
+                themePrefs.setAiConsentAccepted(true)
+            }
             _nextBlockState.value = AiTaskState.Loading
+            // Strictly enforce FREE_TIER_PRIVACY_MODE: requests a generic educational 4-week template only.
             val result = analyst.proposeNextTrainingBlock(
                 profile = st.profile,
                 currentBlock = st.activeBlock,
@@ -566,13 +660,14 @@ class GymViewModel @JvmOverloads constructor(
                 readiness = st.readinessCheckIns,
                 equipment = st.equipment,
                 evidenceSources = st.evidenceSources,
-                measurements = st.measurements
+                measurements = st.measurements,
+                freeTierPrivacyMode = true
             )
             result.onSuccess { proposal ->
                 _proposedNextBlock.value = proposal
-                _nextBlockState.value = AiTaskState.Success("AI block proposal ready for your approval.")
+                _nextBlockState.value = AiTaskState.Success("Generic AI block template ready for your review.")
             }.onFailure { err ->
-                _nextBlockState.value = AiTaskState.Error(err.message ?: "Unable to generate AI block proposal.")
+                _nextBlockState.value = AiTaskState.Error(err.message ?: "Unable to generate generic AI block template.")
             }
         }
     }
@@ -681,5 +776,11 @@ class GymViewModel @JvmOverloads constructor(
         val proposedNextBlock: ProposedNextBlock?,
         val snackbarMessage: String?,
         val selectedVolumeWeek: Int?
+    )
+
+    private data class AiPrefsAndQaBundle(
+        val prefs: AiPrivacyPreferences,
+        val qaState: AiTaskState,
+        val qaAnswer: GeneralFitnessAnswer?
     )
 }

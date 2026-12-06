@@ -58,6 +58,8 @@ fun DashboardScreen(
         ?: state.completedSessions.firstOrNull()?.session?.weekNumber ?: 1
 
     var showPrivacyDialog by remember { mutableStateOf(false) }
+    var pendingQaQuestion by remember { mutableStateOf<String?>(null) }
+    var generalQuestionInput by remember { mutableStateOf("") }
 
     LazyColumn(
         modifier = Modifier
@@ -425,43 +427,197 @@ fun DashboardScreen(
             }
         }
 
-        // Training Analyst Section
+        // General Fitness Education (Gemini Free-Tier Privacy Mode)
         item {
+            val aiAvailable = state.isAiConfigured && state.cloudAiEnabled
             SectionHeader(
-                title = "Training Analyst",
-                subtitle = if (state.isAiConfigured) {
-                    "Evidence-based guidance from your logs"
-                } else {
-                    "Cloud AI unavailable — Firebase configuration required"
+                title = "General Fitness Guide",
+                subtitle = when {
+                    !state.cloudAiEnabled -> "Cloud AI disabled — local personalized progression active"
+                    !state.isAiConfigured -> "Cloud AI unavailable — Firebase configuration required"
+                    else -> "Gemini Free-Tier Privacy Mode • No personal logs sent"
                 },
                 action = {
                     FilledTonalButton(
-                        onClick = { showPrivacyDialog = true },
-                        enabled = state.isAiConfigured && state.aiAnalysisState !is AiTaskState.Loading,
+                        onClick = {
+                            pendingQaQuestion = null
+                            showPrivacyDialog = true
+                        },
+                        enabled = aiAvailable && state.aiAnalysisState !is AiTaskState.Loading,
                         shape = RoundedCornerShape(12.dp),
                         modifier = Modifier
-                            .heightIn(min = 44.dp)
+                            .heightIn(min = 48.dp)
                             .testTag("run_ai_analyst_button")
                     ) {
                         if (state.aiAnalysisState is AiTaskState.Loading) {
                             CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
                             Spacer(Modifier.width(8.dp))
-                            Text("Reviewing")
+                            Text("Loading")
                         } else {
                             Icon(Icons.Default.AutoAwesome, contentDescription = null, modifier = Modifier.size(17.dp))
                             Spacer(Modifier.width(6.dp))
-                            Text(if (state.isAiConfigured) "Analyze" else "Unavailable")
+                            Text(
+                                when {
+                                    !state.cloudAiEnabled -> "Disabled"
+                                    !state.isAiConfigured -> "Unavailable"
+                                    else -> "General Guide"
+                                }
+                            )
                         }
                     }
                 }
             )
         }
 
+        // Privacy Status & General Fitness Q&A Card
+        item {
+            val aiAvailable = state.isAiConfigured && state.cloudAiEnabled
+            Surface(
+                shape = MaterialTheme.shapes.medium,
+                color = MaterialTheme.colorScheme.surface,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier
+                        .border(1.dp, MaterialTheme.colorScheme.outlineVariant, MaterialTheme.shapes.medium)
+                        .padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Text(
+                        text = if (state.cloudAiEnabled) {
+                            "Personalized load, bodyweight, timed, recovery, and injury-aware progression runs offline on your device. Gemini is restricted to general fitness education (technique, training principles, conditioning, and non-personal recovery concepts)."
+                        } else {
+                            "Cloud AI is turned off in Settings. All personalized progression, workout logging, analytics, substitutions, and offline block proposals remain fully active locally."
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+
+                    if (aiAvailable) {
+                        val quickTopics = listOf(
+                            "Double progression & RIR" to "Explain how double progression with 1 to 3 reps in reserve (RIR) works in full-body resistance training.",
+                            "Exercise technique cues" to "Explain general bracing, controlled tempo, and full range-of-motion principles for compound resistance exercises.",
+                            "Recovery principles" to "Explain general non-personal recovery principles between full-body training sessions, including sleep and deload concepts.",
+                            "Cardio conditioning" to "Explain general aerobic conditioning integration alongside 3-day full-body resistance training."
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            quickTopics.take(2).forEach { (label, promptText) ->
+                                SuggestionChip(
+                                    onClick = {
+                                        generalQuestionInput = promptText
+                                        pendingQaQuestion = promptText
+                                        if (state.aiConsentAccepted) {
+                                            viewModel.askGeneralFitnessQuestion(promptText)
+                                        } else {
+                                            showPrivacyDialog = true
+                                        }
+                                    },
+                                    label = { Text(label, style = MaterialTheme.typography.labelSmall, maxLines = 1) },
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            quickTopics.drop(2).forEach { (label, promptText) ->
+                                SuggestionChip(
+                                    onClick = {
+                                        generalQuestionInput = promptText
+                                        pendingQaQuestion = promptText
+                                        if (state.aiConsentAccepted) {
+                                            viewModel.askGeneralFitnessQuestion(promptText)
+                                        } else {
+                                            showPrivacyDialog = true
+                                        }
+                                    },
+                                    label = { Text(label, style = MaterialTheme.typography.labelSmall, maxLines = 1) },
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                        }
+
+                        OutlinedTextField(
+                            value = generalQuestionInput,
+                            onValueChange = { generalQuestionInput = it },
+                            label = { Text("Ask a general fitness question") },
+                            supportingText = {
+                                Text("General topics only — do not enter personal health, weight, or injury details.")
+                            },
+                            maxLines = 3,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("general_fitness_question_input")
+                        )
+
+                        Button(
+                            onClick = {
+                                val q = generalQuestionInput.trim()
+                                pendingQaQuestion = q
+                                if (state.aiConsentAccepted) {
+                                    viewModel.askGeneralFitnessQuestion(q)
+                                } else {
+                                    showPrivacyDialog = true
+                                }
+                            },
+                            enabled = generalQuestionInput.trim().length >= 3 && state.generalQaState !is AiTaskState.Loading,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .testTag("ask_general_fitness_button")
+                        ) {
+                            if (state.generalQaState is AiTaskState.Loading) {
+                                CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                                Spacer(Modifier.width(8.dp))
+                                Text("Answering...")
+                            } else {
+                                Icon(Icons.Default.School, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(8.dp))
+                                Text("Ask General Question (Privacy Mode)")
+                            }
+                        }
+                    }
+
+                    if (state.generalQaState is AiTaskState.Error) {
+                        SafetyAlertBanner(state.generalQaState.message)
+                    }
+
+                    state.generalQaAnswer?.let { ans ->
+                        HorizontalDivider()
+                        EvidencePill(ans.evidenceBasis)
+                        Text(ans.title, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                        Text(ans.answer, style = MaterialTheme.typography.bodySmall)
+                        ans.keyTakeaways.forEach { bullet ->
+                            Text(
+                                text = "• $bullet",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Text(
+                            text = "Source: ${ans.citation}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                        Text(
+                            text = ans.educationalDisclaimer,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            }
+        }
+
         if (state.aiAnalysisState is AiTaskState.Error) {
             item {
                 SafetyAlertBanner(state.aiAnalysisState.message)
             }
-        } else if (!state.isAiConfigured) {
+        } else if (!state.isAiConfigured && state.cloudAiEnabled) {
             item {
                 Surface(
                     shape = MaterialTheme.shapes.small,
@@ -469,7 +625,7 @@ fun DashboardScreen(
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Text(
-                        text = "Cloud AI analysis is unavailable because Firebase is not configured in this build. Deterministic progression, analytics, and offline block proposals continue to work locally.",
+                        text = "Cloud AI education is unavailable because Firebase is not configured in this build. Deterministic progression, analytics, and offline block proposals continue to work locally.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.padding(12.dp)
@@ -487,7 +643,7 @@ fun DashboardScreen(
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Text(
-                        text = "Complete a few workouts or tap Analyze to receive structured coaching recommendations.",
+                        text = "Tap General Guide to fetch general evidence-based training principles (no personal logs sent), or log workouts for local on-device progression.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.padding(16.dp)
@@ -538,31 +694,30 @@ fun DashboardScreen(
     }
 
     if (showPrivacyDialog) {
-        AlertDialog(
-            onDismissRequest = { showPrivacyDialog = false },
-            icon = { Icon(Icons.Default.PrivacyTip, contentDescription = null) },
-            title = { Text("Run Gemini Analysis?") },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(viewModel.getAiPrivacyDisclosure(), style = MaterialTheme.typography.bodySmall)
-                    Text(
-                        text = "Your data stays stored locally on your device. Only anonymized workout summaries are sent for coaching explanations.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
+        val qaText = pendingQaQuestion
+        AiConsentAndDisclosureDialog(
+            title = if (qaText != null) "Send General Question to Gemini?" else "Fetch General Fitness Guide?",
+            disclosureText = viewModel.getAiPrivacyDisclosure(),
+            confirmLabel = if (qaText != null) "Ask Now" else "Continue",
+            confirmTestTag = "confirm_ai_analysis",
+            consentAlreadyAccepted = state.aiConsentAccepted,
+            onConfirm = {
+                showPrivacyDialog = false
+                if (qaText != null) {
+                    viewModel.askGeneralFitnessQuestion(qaText, consentConfirmedNow = true)
+                    pendingQaQuestion = null
+                } else {
+                    viewModel.runAiCoachingAnalysis(consentConfirmedNow = true)
                 }
             },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        showPrivacyDialog = false
-                        viewModel.runAiCoachingAnalysis()
-                    },
-                    modifier = Modifier.testTag("confirm_ai_analysis")
-                ) { Text("Analyze Now") }
+            onDisableCloudAi = {
+                showPrivacyDialog = false
+                pendingQaQuestion = null
+                viewModel.setCloudAiEnabled(false)
             },
-            dismissButton = {
-                TextButton(onClick = { showPrivacyDialog = false }) { Text("Cancel") }
+            onDismiss = {
+                showPrivacyDialog = false
+                pendingQaQuestion = null
             }
         )
     }

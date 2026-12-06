@@ -20,6 +20,7 @@ import androidx.compose.ui.unit.dp
 import com.example.data.model.EquipmentCategory
 import com.example.ui.GymAppUiState
 import com.example.ui.GymViewModel
+import com.example.ui.components.AiConsentAndDisclosureDialog
 import com.example.ui.components.SafetyAlertBanner
 import com.example.ui.components.SectionHeader
 import com.example.ui.theme.ThemeMode
@@ -50,6 +51,7 @@ fun SettingsAndBackupScreen(
 
     var showAddEquipDialog by remember { mutableStateOf(false) }
     var showDeleteConfirm by remember { mutableStateOf(false) }
+    var showAiDisclosureReview by remember { mutableStateOf(false) }
 
     // Zero-permission Android Storage Access Framework launchers for JSON & CSV
     val exportJsonLauncher = rememberLauncherForActivityResult(
@@ -292,6 +294,74 @@ fun SettingsAndBackupScreen(
             }
         }
 
+        // Cloud AI & Free-Tier Privacy Controls
+        item {
+            Surface(
+                shape = MaterialTheme.shapes.medium,
+                color = MaterialTheme.colorScheme.surface,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier
+                        .border(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.45f), MaterialTheme.shapes.medium)
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    SectionHeader(
+                        "Cloud AI & Free-Tier Privacy",
+                        "Zero personal workout, health, or measurement data sent to Gemini"
+                    )
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Enable Cloud AI (Gemini Free Tier)", style = MaterialTheme.typography.titleSmall)
+                            Text(
+                                text = if (state.cloudAiEnabled) {
+                                    "Enabled for general fitness education only (Free-Tier Privacy Mode enforced)"
+                                } else {
+                                    "Disabled — 100% offline mode; no remote Gemini requests will be sent"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = state.cloudAiEnabled,
+                            onCheckedChange = { viewModel.setCloudAiEnabled(it) },
+                            modifier = Modifier.testTag("cloud_ai_enabled_switch")
+                        )
+                    }
+
+                    Text(
+                        text = "Free-Tier Privacy Mode (Active): Personal workout history, weights, reps, RIR, body measurements, readiness/sleep/soreness logs, injuries, medical restrictions, and exact benchmarks stay strictly in local Room storage. All personalized progression and substitutions run offline on-device.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                        OutlinedButton(
+                            onClick = { showAiDisclosureReview = true },
+                            modifier = Modifier.weight(1f).heightIn(min = 48.dp).testTag("review_ai_disclosure_button")
+                        ) {
+                            Text("Review Disclosure")
+                        }
+                        if (state.aiConsentAccepted) {
+                            OutlinedButton(
+                                onClick = { viewModel.revokeAiConsent() },
+                                modifier = Modifier.weight(1f).heightIn(min = 48.dp).testTag("revoke_ai_consent_button")
+                            ) {
+                                Text("Revoke Consent")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         // Local-First Data Backup, CSV Export & Privacy Controls
         item {
             Surface(
@@ -307,7 +377,7 @@ fun SettingsAndBackupScreen(
                 ) {
                     SectionHeader("Data Backup, Export & Privacy", "Private single-user local SQLite storage")
                     Text(
-                        text = "All workout logs, history, measurements, and plans are stored offline on this device. No public profile, social feed, or multi-user account exists. When you manually request Gemini AI coaching, only anonymized training summaries are sent via Firebase AI Logic.",
+                        text = "All workout logs, history, measurements, readiness check-ins, injuries, and plans are stored offline on this device. No public profile, social feed, or multi-user account exists. In Free-Tier Privacy Mode, personal fitness and health records are never transmitted to Gemini.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -411,6 +481,27 @@ fun SettingsAndBackupScreen(
                 }
             },
             dismissButton = { TextButton(onClick = { showDeleteConfirm = false }) { Text("Cancel") } }
+        )
+    }
+
+    if (showAiDisclosureReview) {
+        AiConsentAndDisclosureDialog(
+            title = "Free-Tier AI Privacy Disclosure",
+            disclosureText = viewModel.getAiPrivacyDisclosure(),
+            confirmLabel = "Done",
+            confirmTestTag = "confirm_settings_ai_disclosure",
+            consentAlreadyAccepted = state.aiConsentAccepted,
+            onConfirm = {
+                if (!state.aiConsentAccepted) {
+                    viewModel.acceptAiConsent()
+                }
+                showAiDisclosureReview = false
+            },
+            onDisableCloudAi = {
+                showAiDisclosureReview = false
+                viewModel.setCloudAiEnabled(false)
+            },
+            onDismiss = { showAiDisclosureReview = false }
         )
     }
 }

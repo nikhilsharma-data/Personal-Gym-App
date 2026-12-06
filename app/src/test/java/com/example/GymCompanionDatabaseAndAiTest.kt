@@ -574,6 +574,18 @@ class GymCompanionDatabaseAndAiTest {
     fun configuredAiModelIdentifiers_matchSupportedFirebaseAiLogicModels() {
         assertEquals("gemini-4-hydrogen", GeminiTrainingAnalyst.PRIMARY_MODEL_NAME)
         assertEquals("gemini-3.5-flash-lite", GeminiTrainingAnalyst.FALLBACK_MODEL_NAME)
+
+        val analyst = GeminiTrainingAnalyst()
+        assertEquals(
+            com.google.firebase.ai.type.GenerativeBackend.googleAI(),
+            analyst.configuredBackend()
+        )
+        val appCheckError = analyst.userFriendlyErrorMessage(
+            Exception("HTTP 403 App Check token rejected"),
+            defaultMsg = "Unable to run AI analysis."
+        )
+        assertTrue(appCheckError.contains("App Check", ignoreCase = true))
+        assertTrue(appCheckError.contains("offline", ignoreCase = true))
     }
 
     // -------------------------------------------------------------------------
@@ -1260,6 +1272,79 @@ class GymCompanionDatabaseAndAiTest {
         } finally {
             migratedDb.close()
             dbFile.delete()
+        }
+    }
+
+    @Test
+    fun aiContextPrompt_includesMeasurementsInjuriesRestrictionsAndPrivacyDisclosure() {
+        val analyst = GeminiTrainingAnalyst()
+        val profile = UserProfileEntity(
+            currentInjuries = "Left shoulder impingement",
+            painTriggers = "Deep overhead press",
+            exercisesToAvoid = "Barbell overhead press",
+            medicalRestrictions = "Avoid behind-the-neck pressing"
+        )
+        val measurements = listOf(
+            BodyMeasurementEntity(
+                id = 1,
+                dateEpochDay = LocalDate.of(2026, 12, 1).toEpochDay(),
+                weightKg = 68.5,
+                run1600mSeconds = 425,
+                maxPushUps = 28,
+                maxPullUps = 7,
+                maxSquats = 55,
+                plankSeconds = 75
+            )
+        )
+        val prompt = analyst.buildContextPrompt(
+            profile = profile,
+            sessions = emptyList(),
+            volume = WeeklyVolumeAnalytics("Week 1", emptyList(), 4, 6, "4:6", emptyMap(), emptyList()),
+            readiness = emptyList(),
+            equipment = listOf(EquipmentItemEntity("leg_press", "Leg Press", "Machine", isAvailable = false)),
+            evidenceSources = SeedData.defaultEvidenceSources,
+            measurements = measurements
+        )
+
+        assertTrue(prompt.contains("Left shoulder impingement"))
+        assertTrue(prompt.contains("Barbell overhead press"))
+        assertTrue(prompt.contains("Leg Press"))
+        assertTrue(prompt.contains("Weight 68.5kg"))
+        assertTrue(prompt.contains("Push-ups 28"))
+        assertTrue(prompt.contains("Pull-ups 7"))
+        assertTrue(prompt.contains("Plank 75s"))
+        assertFalse(prompt.contains("@"))
+
+        val disclosure = analyst.buildDataDisclosureSummary(
+            completedCount = 3,
+            readinessCount = 2,
+            unavailableEquipmentCount = 1,
+            hasLimitations = true,
+            measurementsCount = 1
+        )
+        assertTrue(disclosure.contains("no name, email, or account identifiers", ignoreCase = true))
+        assertTrue(disclosure.contains("1 recent measurement/benchmark entry", ignoreCase = true))
+        assertTrue(disclosure.contains("injury/exercise limitations", ignoreCase = true))
+    }
+
+    @Test
+    fun debugAppCheck_persistsIntentDebugTokenSynchronouslyWhenFirebaseInitialized() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val testToken = "00000000-0000-0000-0000-000000000001"
+        val intent = android.content.Intent().putExtra("FIREBASE_APPCHECK_DEBUG_TOKEN", testToken)
+
+        configureAppCheck(context, intent)
+
+        val apps = com.google.firebase.FirebaseApp.getApps(context)
+        if (apps.isNotEmpty()) {
+            val persistenceKey = apps.first().persistenceKey
+            val prefs = context.getSharedPreferences(
+                "com.google.firebase.appcheck.debug.store.$persistenceKey",
+                Context.MODE_PRIVATE
+            )
+            assertEquals(testToken, prefs.getString("com.google.firebase.appcheck.debug.DEBUG_SECRET", null))
+            // Clean up synthetic test secret so it never lingers
+            prefs.edit().remove("com.google.firebase.appcheck.debug.DEBUG_SECRET").commit()
         }
     }
 }

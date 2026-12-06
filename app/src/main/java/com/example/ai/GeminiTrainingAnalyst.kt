@@ -9,6 +9,7 @@ import com.example.domain.WeeklyVolumeAnalytics
 import com.google.firebase.Firebase
 import com.google.firebase.ai.GenerativeModel
 import com.google.firebase.ai.ai
+import com.google.firebase.ai.type.GenerativeBackend
 import com.google.firebase.ai.type.QuotaExceededException
 import com.google.firebase.ai.type.RequestTimeoutException
 import com.google.firebase.ai.type.Schema
@@ -406,8 +407,14 @@ class GeminiTrainingAnalyst(
         thinkingConfig = thinkingConfig { thinkingLevel = level }
     }
 
+    internal fun configuredBackend(): GenerativeBackend = GenerativeBackend.googleAI()
+
+    private val aiBackend by lazy {
+        Firebase.ai(backend = configuredBackend())
+    }
+
     private val primaryRecModel by lazy {
-        Firebase.ai.generativeModel(
+        aiBackend.generativeModel(
             modelName = PRIMARY_MODEL_NAME,
             generationConfig = buildRecConfig(ThinkingLevel.LOW),
             systemInstruction = analystSystemInstruction
@@ -415,7 +422,7 @@ class GeminiTrainingAnalyst(
     }
 
     private val fallbackRecModel by lazy {
-        Firebase.ai.generativeModel(
+        aiBackend.generativeModel(
             modelName = FALLBACK_MODEL_NAME,
             generationConfig = buildRecConfig(ThinkingLevel.MINIMAL),
             systemInstruction = analystSystemInstruction
@@ -423,7 +430,7 @@ class GeminiTrainingAnalyst(
     }
 
     private val primaryBlockModel by lazy {
-        Firebase.ai.generativeModel(
+        aiBackend.generativeModel(
             modelName = PRIMARY_MODEL_NAME,
             generationConfig = buildBlockConfig(ThinkingLevel.LOW),
             systemInstruction = analystSystemInstruction
@@ -431,7 +438,7 @@ class GeminiTrainingAnalyst(
     }
 
     private val fallbackBlockModel by lazy {
-        Firebase.ai.generativeModel(
+        aiBackend.generativeModel(
             modelName = FALLBACK_MODEL_NAME,
             generationConfig = buildBlockConfig(ThinkingLevel.MINIMAL),
             systemInstruction = analystSystemInstruction
@@ -476,11 +483,13 @@ class GeminiTrainingAnalyst(
         completedCount: Int,
         readinessCount: Int,
         unavailableEquipmentCount: Int,
-        hasLimitations: Boolean
+        hasLimitations: Boolean,
+        measurementsCount: Int = 0
     ): String {
         return "Minimal data sent to Gemini via Firebase AI Logic (no name, email, or account identifiers): " +
             "your training goals, $completedCount completed workout summaries (sets/reps/recorded weights/RIR/pain notes), " +
             "weekly push/pull/lower volume totals, ${minOf(readinessCount, 3)} recent readiness check-in(s), " +
+            "${minOf(measurementsCount, 3)} recent measurement/benchmark entry(ies), " +
             "$unavailableEquipmentCount unavailable equipment flag(s), and " +
             if (hasLimitations) "your recorded injury/exercise limitations." else "no recorded injury limitations."
     }
@@ -491,10 +500,11 @@ class GeminiTrainingAnalyst(
         volume: WeeklyVolumeAnalytics,
         readiness: List<ReadinessCheckInEntity>,
         equipment: List<EquipmentItemEntity>,
-        evidenceSources: List<EvidenceSourceEntity>
+        evidenceSources: List<EvidenceSourceEntity>,
+        measurements: List<BodyMeasurementEntity> = emptyList()
     ): Result<List<AiRecommendationEntity>> {
         return try {
-            val prompt = buildContextPrompt(profile, sessions, volume, readiness, equipment, evidenceSources) +
+            val prompt = buildContextPrompt(profile, sessions, volume, readiness, equipment, evidenceSources, measurements) +
                 "\n\nInterpret these deterministic summaries and generate 2 to 3 concrete, data-backed coaching recommendations following the JSON schema."
 
             val jsonText = executeWithFallback(AiTaskType.RECOMMENDATIONS, prompt)
@@ -517,10 +527,11 @@ class GeminiTrainingAnalyst(
         volume: WeeklyVolumeAnalytics,
         readiness: List<ReadinessCheckInEntity>,
         equipment: List<EquipmentItemEntity>,
-        evidenceSources: List<EvidenceSourceEntity>
+        evidenceSources: List<EvidenceSourceEntity>,
+        measurements: List<BodyMeasurementEntity> = emptyList()
     ): Result<ProposedNextBlock> {
         return try {
-            val prompt = buildContextPrompt(profile, sessions, volume, readiness, equipment, evidenceSources) +
+            val prompt = buildContextPrompt(profile, sessions, volume, readiness, equipment, evidenceSources, measurements) +
                 "\nCurrent Training Block: ${currentBlock?.name ?: "Block 1"}" +
                 "\n\nPropose the NEXT 4-week training block tailored to this user's actual completed performance, recovery, goals, and available equipment. Do not change exercises randomly — explain why any set volume or progression adjustments are proposed."
 
@@ -546,6 +557,8 @@ class GeminiTrainingAnalyst(
                 "AI service quota is temporarily reached. Please try again later; offline logging and deterministic analytics remain available."
             e is RequestTimeoutException || "deadline exceeded" in msg ->
                 "AI request timed out. Offline logging and deterministic analytics remain available."
+            "403" in msg || "app check" in msg || "attestation" in msg ->
+                "AI request was rejected by Firebase App Check attestation (HTTP 403). Offline logging and deterministic analytics remain available."
             "503" in msg || "unavailable" in msg || "overloaded" in msg ->
                 "AI service is temporarily unavailable. Offline logging and deterministic analytics remain available."
             else -> e.localizedMessage?.take(180) ?: defaultMsg
@@ -558,7 +571,8 @@ class GeminiTrainingAnalyst(
         volume: WeeklyVolumeAnalytics,
         readiness: List<ReadinessCheckInEntity>,
         equipment: List<EquipmentItemEntity>,
-        evidenceSources: List<EvidenceSourceEntity>
+        evidenceSources: List<EvidenceSourceEntity>,
+        measurements: List<BodyMeasurementEntity> = emptyList()
     ): String {
         val completed = sessions
             .filter { it.session.status == WorkoutStatus.COMPLETED.name }
@@ -567,6 +581,10 @@ class GeminiTrainingAnalyst(
 
         val sortedReadiness = readiness
             .sortedWith(compareByDescending<ReadinessCheckInEntity> { it.dateEpochDay }.thenByDescending { it.id })
+            .take(3)
+
+        val sortedMeasurements = measurements
+            .sortedWith(compareByDescending<BodyMeasurementEntity> { it.dateEpochDay }.thenByDescending { it.id })
             .take(3)
 
         val unavailableEq = equipment.filter { !it.isAvailable }.map { it.name }
@@ -610,6 +628,30 @@ class GeminiTrainingAnalyst(
             appendLine("Window: ${volume.weekLabel}")
             appendLine("Push/Pull: ${volume.pushPullRatioText}")
             appendLine("Lower patterns: ${volume.lowerPatternSets.entries.joinToString(", ") { "${it.key.displayName}=${it.value} sets" }}")
+
+            appendLine("\n=== RECENT BODY & PERFORMANCE MEASUREMENTS (DATE-SORTED) ===")
+            if (sortedMeasurements.isEmpty()) {
+                appendLine("None logged yet.")
+            } else {
+                sortedMeasurements.forEach { m ->
+                    val metrics = buildList {
+                        m.weightKg?.let { add("Weight ${AnalyticsEngine.formatKg(it)}kg") }
+                        m.waistCm?.let { add("Waist ${AnalyticsEngine.formatKg(it)}cm") }
+                        m.run1600mSeconds?.let { add("1.6km ${AnalyticsEngine.formatDuration(it)}") }
+                        m.run5kSeconds?.let { add("5km ${AnalyticsEngine.formatDuration(it)}") }
+                        m.maxPushUps?.let { add("Push-ups $it") }
+                        m.maxPullUps?.let { add("Pull-ups $it") }
+                        m.maxSquats?.let { add("Squats $it") }
+                        m.plankSeconds?.let { add("Plank ${it}s") }
+                        if (m.cardioDistanceKm != null && m.cardioDurationMin != null) {
+                            add("${m.cardioActivityType} ${m.cardioDistanceKm}km/${m.cardioDurationMin}min")
+                        }
+                    }
+                    if (metrics.isNotEmpty()) {
+                        appendLine("${LocalDate.ofEpochDay(m.dateEpochDay)}: ${metrics.joinToString(", ")}")
+                    }
+                }
+            }
 
             appendLine("\n=== RECENT READINESS CHECK-INS (DATE-SORTED) ===")
             if (sortedReadiness.isEmpty()) {

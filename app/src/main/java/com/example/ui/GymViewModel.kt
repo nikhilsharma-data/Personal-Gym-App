@@ -489,7 +489,8 @@ class GymViewModel @JvmOverloads constructor(
             completedCount = st.completedSessions.size,
             readinessCount = st.readinessCheckIns.size,
             unavailableEquipmentCount = st.equipment.count { !it.isAvailable },
-            hasLimitations = hasLim
+            hasLimitations = hasLim,
+            measurementsCount = st.measurements.size
         )
     }
 
@@ -509,7 +510,8 @@ class GymViewModel @JvmOverloads constructor(
                 volume = st.weeklyVolume,
                 readiness = st.readinessCheckIns,
                 equipment = st.equipment,
-                evidenceSources = st.evidenceSources
+                evidenceSources = st.evidenceSources,
+                measurements = st.measurements
             )
             result.onSuccess { recs ->
                 repository.saveRecommendations(recs)
@@ -563,7 +565,8 @@ class GymViewModel @JvmOverloads constructor(
                 volume = st.weeklyVolume,
                 readiness = st.readinessCheckIns,
                 equipment = st.equipment,
-                evidenceSources = st.evidenceSources
+                evidenceSources = st.evidenceSources,
+                measurements = st.measurements
             )
             result.onSuccess { proposal ->
                 _proposedNextBlock.value = proposal

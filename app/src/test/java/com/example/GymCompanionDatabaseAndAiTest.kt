@@ -573,19 +573,73 @@ class GymCompanionDatabaseAndAiTest {
     @Test
     fun configuredAiModelIdentifiers_matchSupportedFirebaseAiLogicModels() {
         assertEquals("gemini-4-hydrogen", GeminiTrainingAnalyst.PRIMARY_MODEL_NAME)
-        assertEquals("gemini-3.5-flash-lite", GeminiTrainingAnalyst.FALLBACK_MODEL_NAME)
+        assertEquals("gemini-3.8-flash", GeminiTrainingAnalyst.FALLBACK_MODEL_NAME)
 
         val analyst = GeminiTrainingAnalyst()
         assertEquals(
             com.google.firebase.ai.type.GenerativeBackend.googleAI(),
             analyst.configuredBackend()
         )
+
+        val paidOnlyModels = setOf("gemini-4-neon", "gemini-4-carbon", "gemini-4-argon")
+        for (task in AiTaskType.entries) {
+            val primary = analyst.modelRouteFor(task, useFallback = false)
+            val fallback = analyst.modelRouteFor(task, useFallback = true)
+
+            assertEquals("Primary model must match for $task", "gemini-4-hydrogen", primary.modelName)
+            assertEquals("Fallback model must match for $task", "gemini-3.8-flash", fallback.modelName)
+            assertEquals("Primary thinking level must be LOW for $task", com.google.firebase.ai.type.ThinkingLevel.LOW, primary.thinkingLevel)
+            assertEquals("Fallback thinking level must be LOW for gemini-3.8-flash on $task", com.google.firebase.ai.type.ThinkingLevel.LOW, fallback.thinkingLevel)
+            assertEquals(4096, primary.maxOutputTokens)
+            assertEquals(4096, fallback.maxOutputTokens)
+            assertFalse("Primary model must not be paid-only", primary.modelName in paidOnlyModels)
+            assertFalse("Fallback model must not be paid-only", fallback.modelName in paidOnlyModels)
+        }
+
         val appCheckError = analyst.userFriendlyErrorMessage(
             Exception("HTTP 403 App Check token rejected"),
             defaultMsg = "Unable to run AI analysis."
         )
         assertTrue(appCheckError.contains("App Check", ignoreCase = true))
         assertTrue(appCheckError.contains("offline", ignoreCase = true))
+    }
+
+    @Test
+    fun fallbackExhaustion_returnsClearFreeTierMessageWithoutExtraOrPaidRetries() = runTest {
+        // Both primary and fallback hit HTTP 429 quota -> stops after exactly 2 calls and surfaces clear message
+        val quotaCalls = mutableListOf<Boolean>()
+        val quotaAnalyst = GeminiTrainingAnalyst(
+            executor = AiTextExecutor { _, useFallback, _ ->
+                quotaCalls += useFallback
+                throw TransientAiServiceException("HTTP 429 RESOURCE_EXHAUSTED quota exceeded")
+            }
+        )
+        val quotaRes = quotaAnalyst.askGeneralFitnessQuestion(
+            question = "How does progressive overload work?",
+            evidenceSources = SeedData.defaultEvidenceSources
+        )
+        assertTrue(quotaRes.isFailure)
+        assertEquals("Must attempt primary then fallback once with no third/paid retry", listOf(false, true), quotaCalls)
+        assertTrue(quotaRes.exceptionOrNull()?.message?.contains("429") == true)
+        assertTrue(quotaRes.exceptionOrNull()?.message?.contains("offline", ignoreCase = true) == true)
+
+        // Both primary and fallback hit HTTP 503 capacity -> stops after 2 calls and surfaces clear message
+        val capacityCalls = mutableListOf<Boolean>()
+        val capacityAnalyst = GeminiTrainingAnalyst(
+            executor = AiTextExecutor { _, useFallback, _ ->
+                capacityCalls += useFallback
+                throw Exception("HTTP 503 Service Unavailable - at capacity")
+            }
+        )
+        val capacityRes = capacityAnalyst.proposeNextTrainingBlock(
+            UserProfileEntity(), null, emptyList(),
+            WeeklyVolumeAnalytics("W1", emptyList(), 0, 0, "", emptyMap(), emptyList()),
+            emptyList(), emptyList(), SeedData.defaultEvidenceSources
+        )
+        assertTrue(capacityRes.isFailure)
+        assertEquals(listOf(false, true), capacityCalls)
+        assertTrue(capacityRes.exceptionOrNull()?.message?.contains("503") == true)
+        assertTrue(capacityRes.exceptionOrNull()?.message?.contains("offline", ignoreCase = true) == true)
     }
 
     // -------------------------------------------------------------------------

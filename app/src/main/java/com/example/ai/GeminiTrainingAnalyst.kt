@@ -99,9 +99,20 @@ class GeminiTrainingAnalyst(
     private val primaryTimeoutMs: Long = DEFAULT_PRIMARY_TIMEOUT_MS,
     private val fallbackTimeoutMs: Long = DEFAULT_FALLBACK_TIMEOUT_MS
 ) {
+    data class ModelRouteSpec(
+        val task: AiTaskType,
+        val useFallback: Boolean,
+        val modelName: String,
+        val thinkingLevel: ThinkingLevel,
+        val maxOutputTokens: Int
+    )
+
     companion object {
         const val PRIMARY_MODEL_NAME = "gemini-4-hydrogen"
-        const val FALLBACK_MODEL_NAME = "gemini-3.5-flash-lite"
+        const val FALLBACK_MODEL_NAME = "gemini-3.8-flash"
+        val PRIMARY_THINKING_LEVEL: ThinkingLevel = ThinkingLevel.LOW
+        val FALLBACK_THINKING_LEVEL: ThinkingLevel = ThinkingLevel.LOW
+        const val DEFAULT_MAX_OUTPUT_TOKENS = 4096
         const val FREE_TIER_PRIVACY_MODE_DEFAULT = true
         const val UNVERIFIED_CITATION_FALLBACK =
             "No verified evidence-library citation — treated as Practical Coaching Heuristic"
@@ -444,25 +455,23 @@ class GeminiTrainingAnalyst(
         )
     )
 
-    private fun buildRecConfig(level: ThinkingLevel) = generationConfig {
-        responseMimeType = "application/json"
-        responseSchema = recommendationSchema
-        maxOutputTokens = 4096
-        thinkingConfig = thinkingConfig { thinkingLevel = level }
+    internal fun modelRouteFor(task: AiTaskType, useFallback: Boolean): ModelRouteSpec {
+        // Both gemini-4-hydrogen and gemini-3.8-flash require ThinkingLevel.LOW or higher
+        // (ThinkingLevel.MINIMAL fails with HTTP 400 on both models).
+        return ModelRouteSpec(
+            task = task,
+            useFallback = useFallback,
+            modelName = if (useFallback) FALLBACK_MODEL_NAME else PRIMARY_MODEL_NAME,
+            thinkingLevel = if (useFallback) FALLBACK_THINKING_LEVEL else PRIMARY_THINKING_LEVEL,
+            maxOutputTokens = DEFAULT_MAX_OUTPUT_TOKENS
+        )
     }
 
-    private fun buildBlockConfig(level: ThinkingLevel) = generationConfig {
+    private fun buildConfigFor(schema: Schema, spec: ModelRouteSpec) = generationConfig {
         responseMimeType = "application/json"
-        responseSchema = nextBlockSchema
-        maxOutputTokens = 4096
-        thinkingConfig = thinkingConfig { thinkingLevel = level }
-    }
-
-    private fun buildGeneralQaConfig(level: ThinkingLevel) = generationConfig {
-        responseMimeType = "application/json"
-        responseSchema = generalQaSchema
-        maxOutputTokens = 4096
-        thinkingConfig = thinkingConfig { thinkingLevel = level }
+        responseSchema = schema
+        maxOutputTokens = spec.maxOutputTokens
+        thinkingConfig = thinkingConfig { thinkingLevel = spec.thinkingLevel }
     }
 
     internal fun configuredBackend(): GenerativeBackend = GenerativeBackend.googleAI()
@@ -471,53 +480,21 @@ class GeminiTrainingAnalyst(
         Firebase.ai(backend = configuredBackend())
     }
 
-    private val primaryRecModel by lazy {
+    private fun createLazyModel(task: AiTaskType, useFallback: Boolean, schema: Schema): Lazy<GenerativeModel> = lazy {
+        val spec = modelRouteFor(task, useFallback)
         aiBackend.generativeModel(
-            modelName = PRIMARY_MODEL_NAME,
-            generationConfig = buildRecConfig(ThinkingLevel.LOW),
+            modelName = spec.modelName,
+            generationConfig = buildConfigFor(schema, spec),
             systemInstruction = analystSystemInstruction
         )
     }
 
-    private val fallbackRecModel by lazy {
-        aiBackend.generativeModel(
-            modelName = FALLBACK_MODEL_NAME,
-            generationConfig = buildRecConfig(ThinkingLevel.MINIMAL),
-            systemInstruction = analystSystemInstruction
-        )
-    }
-
-    private val primaryBlockModel by lazy {
-        aiBackend.generativeModel(
-            modelName = PRIMARY_MODEL_NAME,
-            generationConfig = buildBlockConfig(ThinkingLevel.LOW),
-            systemInstruction = analystSystemInstruction
-        )
-    }
-
-    private val fallbackBlockModel by lazy {
-        aiBackend.generativeModel(
-            modelName = FALLBACK_MODEL_NAME,
-            generationConfig = buildBlockConfig(ThinkingLevel.MINIMAL),
-            systemInstruction = analystSystemInstruction
-        )
-    }
-
-    private val primaryGeneralQaModel by lazy {
-        aiBackend.generativeModel(
-            modelName = PRIMARY_MODEL_NAME,
-            generationConfig = buildGeneralQaConfig(ThinkingLevel.LOW),
-            systemInstruction = analystSystemInstruction
-        )
-    }
-
-    private val fallbackGeneralQaModel by lazy {
-        aiBackend.generativeModel(
-            modelName = FALLBACK_MODEL_NAME,
-            generationConfig = buildGeneralQaConfig(ThinkingLevel.MINIMAL),
-            systemInstruction = analystSystemInstruction
-        )
-    }
+    private val primaryRecModel by createLazyModel(AiTaskType.RECOMMENDATIONS, useFallback = false, recommendationSchema)
+    private val fallbackRecModel by createLazyModel(AiTaskType.RECOMMENDATIONS, useFallback = true, recommendationSchema)
+    private val primaryBlockModel by createLazyModel(AiTaskType.NEXT_BLOCK, useFallback = false, nextBlockSchema)
+    private val fallbackBlockModel by createLazyModel(AiTaskType.NEXT_BLOCK, useFallback = true, nextBlockSchema)
+    private val primaryGeneralQaModel by createLazyModel(AiTaskType.GENERAL_QA, useFallback = false, generalQaSchema)
+    private val fallbackGeneralQaModel by createLazyModel(AiTaskType.GENERAL_QA, useFallback = true, generalQaSchema)
 
     private val defaultExecutor: AiTextExecutor by lazy {
         AiTextExecutor { task, useFallback, prompt ->
